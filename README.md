@@ -42,6 +42,8 @@ dsh plugin --profile web add github:yujh129/dsh-literature-agents
 dsh plugin --profile web add C:\path\to\dsh-literature-agents-1.0.2.tgz
 ```
 
+或从 [GitHub Releases](https://github.com/yujh129/dsh-literature-agents/releases/latest) 直接下载预编译包 `dsh-literature-agents-1.0.2.tgz`。
+
 让对话里的 agent 代装：
 
 ```text
@@ -144,7 +146,7 @@ dsh plugin --profile web remove dsh-literature-agents
 | --- | --- |
 | `0.2.1-rc.2` | 支持：activation 的任务选项走旧版嵌套 `request` |
 | `0.2.1-rc.3` ~ `0.2.1` | 支持：activation spec 扁平化（升级指南 `subagent-activation-options`） |
-| `0.2.2-rc.5`（当前桌面版） | 已按 0.2.2-rc.5 的宿主契约对齐：工具注册、开关路由、门控、专家 activation、skill 挂载；三个离线自检覆盖两种 spec 形状 |
+| `0.2.2-rc.5`（当前桌面版） | ✅ 已在真实宿主上验证：工具注册、开关路由、门控、专家召唤、评审团、skill 挂载 |
 | `0.3.x` | 声明支持（`<0.4.0-0`），未逐版验证 |
 | `0.1.x` / `0.2.0` | 不支持 |
 
@@ -152,7 +154,7 @@ dsh plugin --profile web remove dsh-literature-agents
 
 ## 开发自检
 
-四个离线测试（不联网、不写用户状态、不装依赖）：
+三个离线测试（不联网、不写用户状态、不装依赖）：
 
 ```sh
 npm test                 # 全部
@@ -181,11 +183,18 @@ npm run smoke:client     # client.js：模块 id、槽位注册与开关状态�
 | `skills/literature-research/SKILL.md` | 研究协议 |
 | `cordis.patch.yml` | 两条 Host 行：插件本体 + 技能目录 |
 | `locale/*.json`、`icon.svg` | 插件管理器显示元数据 |
-| `dev/*-smoke.mjs` | 上述四个离线测试 |
+| `dev/*-smoke.mjs` | 上述三个离线测试 |
 
 ## 收录到插件市场
 
-dsh-market 的目录来自 curated registry，收录方式是向 [`awesome-dsh-plugin/awesome-dsh-plugin`](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin) 提一个 PR，新增 `data/plugins/yujh129__dsh-literature-agents.yml`。仓库需公开、有 `dsh.bundle`、创建满 24 小时并带 topic `dsh-plugin`；条目只需 `url`、`name`、`category`、`description.{en,zh}`，一个 PR 最多三条。合并后站点与 npm 目录包由 CI 重建，客户端通常一天内可见。
+已收录：[`data/plugins/yujh129__dsh-literature-agents.yml`](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/blob/main/data/plugins/yujh129__dsh-literature-agents.yml)。
+
+目录来自 curated registry（[`awesome-dsh-plugin/awesome-dsh-plugin`](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin)）。条目只是指路牌，**不含版本号**：版本与兼容范围由市场从本仓库的 `package.json`（`version`、`engines.dsh`）读取，默认分支与 tag 都会读。所以发新版只需推送提交（可加 tag），**不需要再提 PR**；只有改条目元数据（`description` / `category` / `icon` / `tarball`）时才需要改那一个 yml 并提 PR。截图放在本仓库的 `screenshots.json`，每天自动抓取。
+
+## 更新日志
+
+- **1.0.2** — 修复专家召唤 / 评审团在新内核上失效：`SubagentActivationSpec` 自 0.2.1-rc.3 起扁平化（任务选项直接挂在 spec 上，嵌套 `request` 已移除），本版改为扁平形状并保留 legacy `request` 镜像。已在 DSH 0.2.2-rc.5 真实宿主上验证。
+- **1.0.1** — 对齐 0.2.2：用 `ctx.subagents.getProvider()` 探测替代已移除的 `list()`；市场标准 README；三套离线自检。
 
 ## 许可
 
@@ -195,9 +204,9 @@ dsh-market 的目录来自 curated registry，收录方式是向 [`awesome-dsh-p
 
 `dsh-literature-agents` gives DeepSeek Harness a literature and classical-Chinese research kit: **9 tools** (scholarly paper search, scholar biographies from Wikidata, Chinese Wikisource full-text retrieval, grounded translation, citation verification, expert summoning, review panels, expert roster), **11 specialist subagents** across 5 domains, **3 parallel review panels**, a bundled research-protocol skill, and a composer switch that gates the whole kit per conversation.
 
-- **Install:** `dsh plugin --profile web add github:yujh129/dsh-literature-agents` (DSH >= 0.2.1-rc.2, declared via `engines.dsh`).
+- **Install:** `dsh plugin --profile web add github:yujh129/dsh-literature-agents` (DSH >= 0.2.1-rc.2, declared via `engines.dsh`); a prebuilt `dsh-literature-agents-1.0.2.tgz` is attached to [GitHub Releases](https://github.com/yujh129/dsh-literature-agents/releases/latest).
 - **Compatibility:** developed on 0.2.1-rc.2, aligned with 0.2.2-rc.5 — `SubagentActivationSpec` is flattened since 0.2.1-rc.3 (`parent`/`prompt`/`maxDepth` sit on the spec), with a legacy nested `request` mirror kept for 0.2.1-rc.2 hosts; the `ctx.subagents.list()` removal is handled by probing `ctx.subagents.getProvider()`. Declared range `>=0.2.1-rc.2 <0.4.0-0`.
 - **Per-conversation switch:** the composer toggle registers at `conversation.input.left`, stores state per session in `~/.dsh/dsh-literature-agents/toggles.json`, and is on by default; disabling it hides all nine tools for that session only.
 - **Honest sources:** every retrieval prints `数据源：…` with a check mark or a failure reason; nothing is fabricated when a source is down.
-- **Tests:** `npm test` runs four offline smoke suites (`dev/manifest-smoke.mjs`, `dev/register-smoke.mjs`, `dev/client-smoke.mjs`).
+- **Tests:** `npm test` runs three offline smoke suites (`dev/manifest-smoke.mjs`, `dev/register-smoke.mjs`, `dev/client-smoke.mjs`).
 - **License:** MIT.
