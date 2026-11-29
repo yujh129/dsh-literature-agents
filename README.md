@@ -3,7 +3,7 @@
 <p align="center">文学与古典文献研究插件 · DeepSeek Harness</p>
 
 <p align="center">
-  <a href="https://github.com/yujh129/dsh-literature-agents"><img src="https://img.shields.io/badge/version-1.0.1-4176E6?style=flat-square" alt="version"></a>
+  <a href="https://github.com/yujh129/dsh-literature-agents"><img src="https://img.shields.io/badge/version-1.0.2-4176E6?style=flat-square" alt="version"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT license"></a>
   <a href="#兼容性"><img src="https://img.shields.io/badge/DSH-0.2.1--rc.2%20~%200.3.x-3B82F6?style=flat-square" alt="DSH version range"></a>
   <a href="https://github.com/yujh129/dsh-literature-agents/stargazers"><img src="https://img.shields.io/github/stars/yujh129/dsh-literature-agents?label=stars&style=flat-square&color=D9A400" alt="GitHub stars"></a>
@@ -17,7 +17,7 @@
 
 ## 安装
 
-需要 **DSH ≥ 0.2.1-rc.2**（包内 `engines.dsh` 声明 `>=0.2.1-rc.2 <0.4.0-0`）。不需要手动准备 Node 或 pnpm，宿主会用自己的运行时安装。
+需要 **DSH ≥ 0.2.1-rc.2**（包内 `engines.dsh` 声明 `>=0.2.1-rc.2 <0.4.0-0`）。不需要手动准备 Node 或 pnpm，宿主会用自己的运行时安装。当前版本按 **0.2.2-rc.5** 的宿主契约对齐：子代理 activation 改用扁平 spec（`parent` / `prompt` / `maxDepth` 直接挂在 spec 上），同时保留旧版嵌套 `request` 镜像字段，因此 0.2.1-rc.2 起的宿主都能召唤专家。
 
 **DSH Desktop**：打开「插件」页 → **Add plugin / 添加插件** → 输入 `github:yujh129/dsh-literature-agents` → 安装 → 点 **Enable now**（立即启用），然后重启 DSH。
 
@@ -39,7 +39,7 @@ dsh plugin --profile web add github:yujh129/dsh-literature-agents
 从本地压缩包装（内网或连不上 GitHub 时）：
 
 ```sh
-dsh plugin --profile web add C:\path\to\dsh-literature-agents-1.0.1.tgz
+dsh plugin --profile web add C:\path\to\dsh-literature-agents-1.0.2.tgz
 ```
 
 让对话里的 agent 代装：
@@ -48,10 +48,10 @@ dsh plugin --profile web add C:\path\to\dsh-literature-agents-1.0.1.tgz
 plugin_manager install_bundle target="github:yujh129/dsh-literature-agents"
 ```
 
-更新：桌面版在「插件」页点该插件的更新；命令行（`dsh web`）把版本号换成 `#v1.0.1` 重新 add：
+更新：桌面版在「插件」页点该插件的更新；命令行（`dsh web`）把版本号换成 `#v1.0.2` 重新 add：
 
 ```sh
-dsh plugin --profile web add github:yujh129/dsh-literature-agents#v1.0.1
+dsh plugin --profile web add github:yujh129/dsh-literature-agents#v1.0.2
 ```
 
 卸载（同时清掉 profile 的 `dependencies` 与 `dsh.profile.bundles` 条目）：
@@ -136,14 +136,15 @@ dsh plugin --profile web remove dsh-literature-agents
     maxDepth: 1       # 召唤出的专家最多再委派一层；provider 不支持 depthLimit 时自动省略
 ```
 
-`provider` 写错时不会静默失败：错误信息会列出宿主当前注册的 provider 名。DSH < 0.2.2 用 `ctx.subagents.list()` 枚举；0.2.2 起该 API 被移除，插件改用 `ctx.subagents.getProvider(name)` 逐个探测 `spawn` / `fork`，找不到时交由宿主报出真实的缺 provider 错误。
+`provider` 写错时不会静默失败：错误信息会列出宿主当前注册的 provider 名。DSH ≤ 0.2.1-rc.2 用 `ctx.subagents.list()` 枚举；0.2.1-rc.3 起该 API 被移除（升级指南 `subagent-service-methods`），插件改用 `ctx.subagents.getProvider(name)` 逐个探测 `spawn` / `fork`，找不到时交由宿主报出真实的缺 provider 错误。
 
 ## 兼容性
 
 | DSH 版本 | 状态 |
 | --- | --- |
-| `0.2.1-rc.2` ~ `0.2.1` | 支持（开发基线） |
-| `0.2.2-rc.5`（当前桌面版） | 已在真实宿主上验证：工具注册、开关路由、门控、专家运行 |
+| `0.2.1-rc.2` | 支持：activation 的任务选项走旧版嵌套 `request` |
+| `0.2.1-rc.3` ~ `0.2.1` | 支持：activation spec 扁平化（升级指南 `subagent-activation-options`） |
+| `0.2.2-rc.5`（当前桌面版） | 已按 0.2.2-rc.5 的宿主契约对齐：工具注册、开关路由、门控、专家 activation、skill 挂载；三个离线自检覆盖两种 spec 形状 |
 | `0.3.x` | 声明支持（`<0.4.0-0`），未逐版验证 |
 | `0.1.x` / `0.2.0` | 不支持 |
 
@@ -195,7 +196,7 @@ dsh-market 的目录来自 curated registry，收录方式是向 [`awesome-dsh-p
 `dsh-literature-agents` gives DeepSeek Harness a literature and classical-Chinese research kit: **9 tools** (scholarly paper search, scholar biographies from Wikidata, Chinese Wikisource full-text retrieval, grounded translation, citation verification, expert summoning, review panels, expert roster), **11 specialist subagents** across 5 domains, **3 parallel review panels**, a bundled research-protocol skill, and a composer switch that gates the whole kit per conversation.
 
 - **Install:** `dsh plugin --profile web add github:yujh129/dsh-literature-agents` (DSH >= 0.2.1-rc.2, declared via `engines.dsh`).
-- **Compatibility:** developed on 0.2.1-rc.2, verified on 0.2.2-rc.5 (the 0.2.2 removal of `ctx.subagents.list()` is handled by probing `ctx.subagents.getProvider()`); declared range `>=0.2.1-rc.2 <0.4.0-0`.
+- **Compatibility:** developed on 0.2.1-rc.2, aligned with 0.2.2-rc.5 — `SubagentActivationSpec` is flattened since 0.2.1-rc.3 (`parent`/`prompt`/`maxDepth` sit on the spec), with a legacy nested `request` mirror kept for 0.2.1-rc.2 hosts; the `ctx.subagents.list()` removal is handled by probing `ctx.subagents.getProvider()`. Declared range `>=0.2.1-rc.2 <0.4.0-0`.
 - **Per-conversation switch:** the composer toggle registers at `conversation.input.left`, stores state per session in `~/.dsh/dsh-literature-agents/toggles.json`, and is on by default; disabling it hides all nine tools for that session only.
 - **Honest sources:** every retrieval prints `数据源：…` with a check mark or a failure reason; nothing is fabricated when a source is down.
 - **Tests:** `npm test` runs four offline smoke suites (`dev/manifest-smoke.mjs`, `dev/register-smoke.mjs`, `dev/client-smoke.mjs`).

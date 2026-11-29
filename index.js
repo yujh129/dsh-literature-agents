@@ -1,11 +1,13 @@
 /**
  * `dsh-literature-agents` — literature and classical-scholarship agents for
- * DeepSeek Harness 0.2.1-rc.2.
+ * DeepSeek Harness 0.2.1-rc.2 and newer (verified on 0.2.2-rc.5).
  *
  * Running logic mirrors `dsh-agency-agents-cs` / `@michengai/dsh-agency-agents`:
  * one Host row, model-facing tools, a standing system-prompt section, and
  * expert runs through `ctx.subagents.startActivation()` with the persona
- * injected into the child through `agent/created`.
+ * injected into the child through `agent/created`. Since 0.2.1-rc.3 that spec
+ * carries the task options directly (`parent`/`prompt`/`maxDepth`); the run
+ * sends both shapes so pre-0.2.1-rc.3 hosts keep working.
  *
  * On top of the roster it adds the three capabilities the request centres on:
  * - scholarly paper search and historian biography lookup (Crossref, OpenAlex,
@@ -326,10 +328,11 @@ function childPrompt(expert, task, instruction) {
 /**
  * The provider names this host can enumerate.
  *
- * `ctx.subagents.list()` existed through DSH 0.2.1 and was removed in 0.2.2,
- * where the provider registry became private and only `getProvider(name)` plus
- * the `subagent/provider-added` event expose it. Enumeration is therefore probed
- * instead of assumed, so one bundle runs on both host generations.
+ * `ctx.subagents.list()` existed through DSH 0.2.1-rc.2 and was removed in
+ * 0.2.1-rc.3 (`subagent-service-methods`), where the provider registry became
+ * private and only `getProvider(name)` plus the `subagent/provider-added` event
+ * expose it. Enumeration is therefore probed instead of assumed, so one bundle
+ * runs on both host generations.
  * @param {import('@deepseek-ai/cordis').Context} ctx
  * @returns {string[] | undefined} names, or undefined when the host stopped listing them
  */
@@ -369,8 +372,8 @@ function resolveProvider(ctx, settings) {
     const names = registered.join('、') || '无';
     throw new Error(`没有可用的子代理 provider（已注册：${names}）。`);
   }
-  // No enumeration (DSH >= 0.2.2): probe the two in-process providers, else let
-  // the activation name the missing default in its own diagnostic.
+  // No enumeration (DSH >= 0.2.1-rc.3): probe the two in-process providers, else
+  // let the activation name the missing default in its own diagnostic.
   for (const candidate of ['spawn', 'fork']) {
     try {
       if (ctx.subagents.getProvider(candidate) !== undefined) return candidate;
@@ -502,17 +505,23 @@ async function runExpertChild(ctx, settings, expert, task, instruction, exec) {
   const supportsDepth = providerInfo?.capabilities?.depthLimit === true;
   const childId = randomUUID();
   const stopListening = installChildPersona(ctx, childId, expert);
+  const prompt = [textBlock(childPrompt(expert, task, instruction))];
+  const depth = supportsDepth ? { maxDepth: settings.maxDepth } : {};
   let activation;
   try {
     activation = await ctx.subagents.startActivation({
       provider,
       label: expert.name,
       childId,
-      request: {
-        parent,
-        prompt: [textBlock(childPrompt(expert, task, instruction))],
-        ...(supportsDepth ? { maxDepth: settings.maxDepth } : {}),
-      },
+      // DSH >= 0.2.1-rc.3 (upgrade-guide `subagent-activation-options`) takes
+      // the task options directly on the spec; the nested `request` field was
+      // removed and `manager.startLocal()` now reads `spec.parent` itself.
+      parent,
+      prompt,
+      ...depth,
+      // DSH <= 0.2.1-rc.2 reads the task options from `spec.request` only.
+      // Newer hosts ignore this unknown key, so one bundle serves both.
+      request: { parent, prompt, ...depth },
       signal: exec.signal,
       delivery: 'caller',
     });

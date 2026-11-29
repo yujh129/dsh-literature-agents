@@ -67,25 +67,39 @@ function makeCtx(options = {}) {
     childId: null,
     maxDepth: undefined,
     disposed: 0,
+    parent: undefined,
+    prompt: undefined,
+    legacy: undefined,
   };
 
   const subagents = {
     getProvider: (token) =>
       providers.includes(token) ? { name: token, capabilities: { depthLimit: true } } : undefined,
-    startActivation: async (request) => {
-      if (!providers.includes(request.provider)) {
-        const error = new Error('no subagent provider registered for "' + request.provider + '"');
+    startActivation: async (spec) => {
+      if (!providers.includes(spec.provider)) {
+        const error = new Error('no subagent provider registered for "' + spec.provider + '"');
         error.code = 'NO_PROVIDER';
         throw error;
       }
-      activity.provider = request.provider;
-      activity.label = request.label;
-      activity.childId = request.childId;
-      activity.maxDepth = request.request.maxDepth;
+      // DSH >= 0.2.1-rc.3 (`subagent-activation-options`) reads the task options
+      // straight off the spec; DSH <= 0.2.1-rc.2 read them from spec.request.
+      // The real host resolves spec.parent itself, so a nested-only spec must
+      // fail here too instead of silently passing the smoke suite.
+      const legacy = spec.request;
+      if (spec.parent === undefined && legacy?.parent === undefined) {
+        throw new Error('startActivation: spec.parent is required on DSH >= 0.2.1-rc.3');
+      }
+      activity.provider = spec.provider;
+      activity.label = spec.label;
+      activity.childId = spec.childId;
+      activity.parent = spec.parent ?? legacy.parent;
+      activity.prompt = spec.prompt ?? legacy.prompt;
+      activity.maxDepth = spec.maxDepth ?? legacy.maxDepth;
+      activity.legacy = legacy;
       return {
         result: Promise.resolve({
           stopReason: 'completed',
-          output: [{ type: 'text', text: '专家答复：' + request.label }],
+          output: [{ type: 'text', text: '专家答复：' + spec.label }],
         }),
         dispose: async () => {
           activity.disposed += 1;
@@ -393,15 +407,25 @@ await check('summon_literature_expert runs on a 0.2.2 host (no list())', async (
   assert.equal(ctx.activity.provider, 'spawn');
   assert.equal(ctx.activity.maxDepth, 1);
   assert.equal(ctx.activity.disposed, 1);
+  // The 0.2.1-rc.3 flattened spec: task options directly on the spec, and the
+  // legacy `request` mirror kept for pre-0.2.1-rc.3 hosts.
+  assert.equal(ctx.activity.parent?.id, 'parent-1', 'parent must sit on the spec');
+  assert.ok(
+    Array.isArray(ctx.activity.prompt) && ctx.activity.prompt[0]?.type === 'text',
+    'prompt must sit on the spec',
+  );
+  assert.equal(ctx.activity.legacy?.parent?.id, 'parent-1', 'legacy request mirror must stay');
+  assert.equal(ctx.activity.legacy?.maxDepth, 1, 'legacy mirror must carry maxDepth');
 });
 
-await check('summon_literature_expert runs on a 0.2.1 host (list() present)', async () => {
+await check('summon_literature_expert runs on a 0.2.1-rc.2 host (list() present)', async () => {
   const ctx = makeCtx({ registry: 'list', providers: ['spawn'] });
   await plugin.apply(ctx.ctx, {});
   const text = await ctx.tools
     .get('summon_literature_expert')
     .execute({ expert: '校勘学家', task: '校勘这一段。' }, exec());
   assert.ok(text.includes('专家答复：'), text);
+  assert.equal(ctx.activity.parent?.id, 'parent-1');
 });
 
 await check('an unknown configured provider is refused with the available names', async () => {
