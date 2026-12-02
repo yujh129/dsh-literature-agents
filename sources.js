@@ -60,16 +60,50 @@ function describeNetworkError(error) {
 
 /**
  * Fetch JSON with a timeout and the caller's cancellation signal.
+ * POST support (method + body) is used by sources whose search endpoints are
+ * form posts (e.g. NCPSSD). Extra headers let callers attach site credentials
+ * configured through the management panel.
  * @param {string} url
- * @param {{ signal?: AbortSignal, source?: string, timeoutMs?: number, accept?: string }} [options]
+ * @param {{
+ *   signal?: AbortSignal,
+ *   source?: string,
+ *   timeoutMs?: number,
+ *   accept?: string,
+ *   method?: string,
+ *   body?: string,
+ *   referer?: string,
+ *   headers?: Record<string, string>,
+ * }} [options]
  * @returns {Promise<any>}
  */
 export async function requestJson(url, options = {}) {
-  const { signal, source = 'http', timeoutMs = DEFAULT_TIMEOUT_MS, accept = 'application/json' } = options;
+  const {
+    signal,
+    source = 'http',
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    accept = 'application/json',
+    method = 'GET',
+    body,
+    referer,
+    headers: extraHeaders,
+  } = options;
   const timeout = AbortSignal.timeout(timeoutMs);
   const combined = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
   const retryable = new Set([403, 429, 500, 502, 503, 504]);
   const backoffMs = [0, 1200, 3500];
+  /** @type {Record<string, string>} */
+  const headers = {
+    'User-Agent': USER_AGENT,
+    Accept: accept,
+    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.6',
+  };
+  if (referer !== undefined && referer !== '') headers.Referer = referer;
+  if (body !== undefined) headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
+  if (extraHeaders !== undefined) {
+    for (const [name, value] of Object.entries(extraHeaders)) {
+      if (typeof value === 'string' && value !== '') headers[name] = value;
+    }
+  }
   let response;
   for (let attempt = 0; attempt < backoffMs.length; attempt += 1) {
     if (backoffMs[attempt] > 0) {
@@ -77,11 +111,9 @@ export async function requestJson(url, options = {}) {
     }
     try {
       response = await fetch(url, {
-        headers: {
-          'User-Agent': USER_AGENT,
-          Accept: accept,
-          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.6',
-        },
+        method,
+        headers,
+        body,
         signal: combined,
       });
     } catch (error) {
@@ -168,6 +200,7 @@ const CROSSREF_MAILTO = 'literature-agents@example.com';
  *   type?: string,
  *   doi?: string,
  *   url?: string,
+ *   issn?: string,
  *   source: string,
  * }} Paper
  */
@@ -835,4 +868,407 @@ export function titleSimilarity(left, right) {
   const coverage = intersection / Math.min(a.size, b.size);
   const contained = Math.min(a.size, b.size) >= 2 ? coverage * 0.95 : 0;
   return Math.max(jaccard, contained);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Platform entry links (no scraping — the user's browser carries the login)  */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Deep-link targets for platforms that cannot or must not be scraped:
+ * CNKI/万方/维普 are login-walled and robot-restricted, NCPSSD and 识典古籍 are
+ * free to read in a browser. The plugin never fetches these pages; it only
+ * hands the URL to the user, whose own session handles authentication.
+ * @typedef {{ name: string, url: string, note?: string }} PlatformLink
+ */
+
+/**
+ * Build per-platform search URLs for a query.
+ * @param {'scholar' | 'classic'} kind
+ * @param {string} query
+ * @returns {PlatformLink[]}
+ */
+export function platformLinks(kind, query) {
+  const raw = String(query ?? '').trim();
+  if (raw === '') return [];
+  const enc = encodeURIComponent(raw);
+  const b64 = Buffer.from(raw, 'utf8').toString('base64');
+  if (kind === 'classic') {
+    return [
+      { name: '识典古籍', url: `https://www.shidianguji.com/search/${enc}`, note: '免费在线全文阅读' },
+      { name: '中国哲学书电子化计划', url: `https://ctext.org/searchbooks.pl?if=gb&searchu=${enc}` },
+      { name: '殆知阁古代文献', url: 'http://www.daizhige.org', note: '文本库，需逐卷浏览' },
+    ];
+  }
+  return [
+    { name: '国家哲学社会科学文献中心', url: `https://www.ncpssd.org/Literature/articlelist?type=6&temp=TS&ajaxKeys=${encodeURIComponent(b64)}`, note: '免费题录，全文需登录' },
+    { name: 'CNKI 检索', url: `https://kns.cnki.net/kns8s/defaultresult/index?kw=${enc}`, note: '需登录/机构网络' },
+    { name: 'CNKI 旧版', url: `https://search.cnki.com.cn/Search/Result?content=${enc}` },
+    { name: '万方', url: `https://s.wanfangdata.com.cn/paper?q=${enc}` },
+    { name: '维普', url: `https://qikan.cqvip.com/Qikan/Search/Index?key=${enc}` },
+  ];
+}
+
+/**
+ * `site:` filter query for the web-search fallback, so that whitelisted search
+ * engines do the crawling and the plugin only consumes their results.
+ * @param {'scholar' | 'classic'} kind
+ * @param {string} query
+ */
+export function siteClueQuery(kind, query) {
+  const raw = String(query ?? '').trim();
+  if (raw === '') return '';
+  if (kind === 'classic') {
+    return `${raw} (site:shidianguji.com OR site:ctext.org)`;
+  }
+  return `${raw} (site:cnki.com.cn OR site:wanfangdata.com.cn OR site:ncpssd.org OR site:cqvip.com)`;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Journal authority whitelist                                                */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * A small, curated whitelist of Chinese core journals for history, classical
+ * texts, literature, linguistics and philosophy. This is NOT the official
+ * CSSCI/北大核心 list (those change and are licensed); it is a static list of
+ * well-known journals this plugin is confident about, used only to badge
+ * results so the model can weigh them. Keeping it explicit and small avoids
+ * mislabelling borderline journals.
+ */
+const AUTHORITATIVE_JOURNALS = new Set([
+  // 史学
+  '历史研究', '中国史研究', '近代史研究', '世界历史', '史学月刊', '史学理论研究',
+  '史林', '安徽史学', '历史档案', '民国档案', '中国历史地理论丛', '中国经济史研究',
+  '敦煌研究', '敦煌学辑刊', '民族研究', '中国边疆史地研究', '西域研究',
+  // 古典文献
+  '文史', '中华文史论丛', '文献', '中国典籍与文化', '古籍整理研究学刊',
+  // 文学
+  '文学评论', '文学遗产', '文艺研究', '中国现代文学研究丛刊', '民族文学研究',
+  '明清小说研究', '红楼梦学刊', '外国文学评论',
+  // 语言
+  '中国语文', '方言', '古汉语研究', '语言研究', '当代语言学', '民族语文',
+  // 哲学
+  '哲学研究', '中国哲学史', '孔子研究', '世界宗教研究',
+]);
+
+/**
+ * Badge for a venue on the whitelist, or undefined.
+ * @param {string | undefined} venue
+ * @returns {string | undefined}
+ */
+export function journalAuthority(venue) {
+  const name = String(venue ?? '').trim();
+  if (name === '') return undefined;
+  if (AUTHORITATIVE_JOURNALS.has(name)) return '核心刊白名单';
+  return undefined;
+}
+
+/* -------------------------------------------------------------------------- */
+/* NCPSSD (国家哲学社会科学文献中心) bibliographic adapter                     */
+/* -------------------------------------------------------------------------- */
+
+const NCPSSD_HOST = 'https://www.ncpssd.org';
+const NCPSSD_LIST_URL = `${NCPSSD_HOST}/Literature/articlelist`;
+/** One request at most every ~1.5s to this host; queries are user-initiated. */
+const NCPSSD_MIN_INTERVAL_MS = 1500;
+let ncpssdNextAt = 0;
+
+/**
+ * Solr-style field expression, mirroring what the site's own front-end sends
+ * (Master.js): a plain keyword is wrapped in field-qualified clauses.
+ * @param {string} query
+ * @param {'auto' | 'title' | 'keyword' | 'author' | 'journal' | 'issn'} field
+ */
+function ncpssdExpression(query, field) {
+  const q = String(query ?? '').trim();
+  if (field === 'title') return `(IKTE="${q}" OR IKPYTE="${q}")`;
+  if (field === 'keyword') return `(IKST="${q}" OR IKSE="${q}")`;
+  if (field === 'author') return `((IKCR=${q} OR IKCE=${q}) AND ik_creator:"${q}"^20 OR (IKCRE="${q}"))`;
+  if (field === 'journal') return `(CNEM=*${q}* OR CNEME=${q})`;
+  if (field === 'issn') return `ISSN="${q}"`;
+  if (/^\d{3,4}-\d{3,4}[\dXx]$/.test(q) || /^\d{4}[A-Z]{1,2}\d*$/.test(q)) return `ISSN="${q}"`;
+  return `(IKTE="${q}" OR IKPYTE="${q}" OR IKST="${q}" OR IKET="${q}" OR IKSE="${q}")`;
+}
+
+/** @param {any} row @returns {Paper} */
+function ncpssdToPaper(row) {
+  const title = stripHtml(row?.title ?? row?.ik_title ?? '');
+  const authors = String(row?.creator ?? '')
+    .split(/[;；]/)
+    .map((name) => stripHtml(name))
+    .filter((name) => name !== '' && name !== '无');
+  let year;
+  if (/^\d{4}$/.test(String(row?.years ?? ''))) year = Number(row.years);
+  else if (typeof row?.date === 'string' && row.date.length >= 4) year = Number(row.date.slice(0, 4));
+  const venueParts = [];
+  const journal = stripHtml(row?.cbw_name ?? '');
+  if (journal !== '') venueParts.push(journal);
+  const issue = stripHtml(row?.num ?? '');
+  if (issue !== '' && issue !== '暂无') venueParts.push(`${String(row?.years ?? '')}年第${issue}期`);
+  const begin = stripHtml(row?.beginpage ?? '');
+  const end = stripHtml(row?.endpage ?? '');
+  if (begin !== '' && begin !== '暂无') {
+    venueParts.push(begin === end ? `第${begin}页` : `第${begin}-${end}页`);
+  }
+  const encryptedUrl = typeof row?.encryptedUrl === 'string' ? row.encryptedUrl : '';
+  const url =
+    encryptedUrl !== ''
+      ? `${NCPSSD_HOST}/Literature/secure/articleinfo?params=${encodeURIComponent(encryptedUrl)}&pageUrl=${encodeURIComponent(NCPSSD_LIST_URL)}`
+      : NCPSSD_LIST_URL;
+  const issn = stripHtml(row?.issn ?? '');
+  return {
+    title,
+    authors,
+    year,
+    venue: venueParts.length > 0 ? venueParts.join('，') : undefined,
+    type: stripHtml(row?.type ?? ''),
+    url,
+    issn: issn !== '' ? issn : undefined,
+    source: 'ncpssd',
+  };
+}
+
+/**
+ * Search NCPSSD's bibliographic index. The endpoint is the same one the site's
+ * own search page posts to; requests are user-initiated (one per tool call),
+ * throttled, cached for ten minutes and never used for bulk crawling. The site
+ * disallows crawlers on this path, which is why the plugin sends single queries
+ * only, and the source can be switched off in the management panel.
+ * @param {{
+ *   query: string,
+ *   field?: 'auto' | 'title' | 'keyword' | 'author' | 'journal' | 'issn',
+ *   limit?: number,
+ *   signal?: AbortSignal,
+ *   cookie?: string,
+ * }} options
+ * @returns {Promise<{ papers: Paper[], total: number }>}
+ */
+export async function searchNcpssd(options) {
+  const { query, field = 'auto', limit = 8, signal, cookie } = options;
+  const q = String(query ?? '').trim();
+  if (q === '') throw new SourceUnavailable('ncpssd', '检索词为空');
+  const expression = ncpssdExpression(q, field);
+  const pageSize = Math.max(1, Math.min(20, limit));
+  const body = new URLSearchParams({
+    search: expression,
+    pageNum: '1',
+    pageSize: String(pageSize),
+    sort: '',
+    sType: '0',
+    ajaxKeys: q,
+    customShowCondition: '',
+  }).toString();
+  const wait = ncpssdNextAt - Date.now();
+  if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+  ncpssdNextAt = Date.now() + NCPSSD_MIN_INTERVAL_MS;
+  const data = await cached(`ncpssd:${expression}:${pageSize}`, () =>
+    requestJson(`${NCPSSD_HOST}/searchHandler/search`, {
+      source: 'NCPSSD',
+      method: 'POST',
+      body,
+      referer: NCPSSD_LIST_URL,
+      headers: {
+        'X-Requested-With': 'XMLHttpRequest',
+        ...(typeof cookie === 'string' && cookie.trim() !== '' ? { Cookie: cookie.trim() } : {}),
+      },
+      signal,
+    }),
+  );
+  const payload = data?.data;
+  const rows = Array.isArray(payload?.rows) ? payload.rows : [];
+  return {
+    papers: rows.map(ncpssdToPaper).filter((paper) => paper.title !== ''),
+    total: Number.isFinite(payload?.total) ? Number(payload.total) : rows.length,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* CBDB (China Biographical Database) — local SQLite first, online link last  */
+/* -------------------------------------------------------------------------- */
+
+/** Deep link into the CBDB online search UI (no scraping). */
+export function cbdbOnlineUrl(name) {
+  const raw = String(name ?? '').trim();
+  return raw === ''
+    ? 'https://cbdb.fas.harvard.edu/'
+    : `https://cbdb.fas.harvard.edu/cbdbapi/person.php?name=${encodeURIComponent(raw)}`;
+}
+
+/**
+ * @typedef {{
+ *   personid: string,
+ *   nameChn: string,
+ *   nameEng?: string,
+ *   indexYear?: number,
+ *   birthYear?: number,
+ *   deathYear?: number,
+ *   altNames: Array<{ name: string, kind?: string }>,
+ *   addresses: Array<{ name: string, kind?: string }>,
+ *   offices: Array<{ name: string, years?: string }>,
+ *   entries: Array<{ name: string, year?: number }>,
+ * }} CbdbPerson
+ */
+
+/**
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {string} table
+ * @returns {Set<string>} column names, lowercased; empty when table is missing
+ */
+function cbdbColumns(db, table) {
+  try {
+    const rows = db.prepare(`PRAGMA table_info(${JSON.stringify(table)})`).all();
+    return new Set(rows.map((row) => String(row.name ?? '').toLowerCase()));
+  } catch {
+    return new Set();
+  }
+}
+
+/** @param {string} value */
+function cbdbNumber(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+/**
+ * Look up a person in a local CBDB SQLite dump (download separately from the
+ * CBDB project at Harvard). The reader is defensive: any facet whose table or
+ * columns are missing is silently skipped, so both the official dump and the
+ * trimmed variants work. Returns { found: false } when the name is unknown.
+ * @param {{ dbPath: string, name: string, limit?: number }} options
+ * @returns {Promise<{ found: boolean, candidates: CbdbPerson[], dbPath: string }>}
+ */
+export async function cbdbLookupLocal(options) {
+  const { dbPath, name, limit = 5 } = options;
+  const target = String(name ?? '').trim();
+  if (target === '') throw new SourceUnavailable('CBDB', '人名为空');
+  if (typeof dbPath !== 'string' || dbPath === '') {
+    throw new SourceUnavailable('CBDB', '未配置 CBDB 数据库路径');
+  }
+  let Database;
+  try {
+    ({ DatabaseSync: Database } = await import('node:sqlite'));
+  } catch (error) {
+    throw new SourceUnavailable('CBDB', `本机 Node 缺少 node:sqlite：${error instanceof Error ? error.message : String(error)}`);
+  }
+  /** @type {import('node:sqlite').DatabaseSync} */
+  let db;
+  try {
+    db = new Database(dbPath, { open: true, readOnly: true });
+  } catch (error) {
+    throw new SourceUnavailable('CBDB', `无法打开 ${dbPath}：${error instanceof Error ? error.message : String(error)}`);
+  }
+  try {
+    const biog = cbdbColumns(db, 'biog_main');
+    if (!biog.has('c_personid') || !(biog.has('c_name_chn') || biog.has('c_name'))) {
+      throw new SourceUnavailable('CBDB', `${dbPath} 里没有 biog_main（c_personid/c_name_chn），不是 CBDB 数据库`);
+    }
+    const nameCol = biog.has('c_name_chn') ? 'c_name_chn' : 'c_name';
+    const pick = [
+      'c_personid',
+      `${nameCol} AS name_chn`,
+      biog.has('c_name') ? 'c_name' : "'' AS c_name",
+      biog.has('c_index_year') ? 'c_index_year' : 'NULL AS c_index_year',
+      biog.has('c_birthyear') ? 'c_birthyear' : 'NULL AS c_birthyear',
+      biog.has('c_deathyear') ? 'c_deathyear' : 'NULL AS c_deathyear',
+    ].join(', ');
+    /** @param {string} sql @param {unknown[]} params */
+    const query = (sql, params) => {
+      try {
+        return db.prepare(sql).all(...params);
+      } catch {
+        return [];
+      }
+    };
+    const cap = Math.max(1, Math.min(10, limit));
+    let rows = query(
+      `SELECT ${pick} FROM biog_main WHERE ${nameCol} = ? LIMIT ${cap}`,
+      [target],
+    );
+    if (rows.length === 0) {
+      rows = query(
+        `SELECT ${pick} FROM biog_main WHERE ${nameCol} LIKE ? LIMIT ${cap}`,
+        [`%${target}%`],
+      );
+    }
+    if (rows.length === 0) return { found: false, candidates: [], dbPath };
+
+    const altCols = cbdbColumns(db, 'ALTNAME_DATA');
+    const altTypes = cbdbColumns(db, 'ALTNAME_TYPE');
+    const addrCols = cbdbColumns(db, 'BIOG_ADDR_DATA');
+    const addrCodes = cbdbColumns(db, 'ADDR_CODES');
+    const postCols = cbdbColumns(db, 'POSTED_DATA');
+    const officeCols = cbdbColumns(db, 'OFFICE_CODES');
+    const entryCols = cbdbColumns(db, 'ENTRY_DATA');
+    const entryCodes = cbdbColumns(db, 'ENTRY_CODES');
+
+    /** @type {CbdbPerson[]} */
+    const candidates = [];
+    for (const row of rows) {
+      const personid = String(row.c_personid ?? '');
+      /** @type {CbdbPerson} */
+      const person = {
+        personid,
+        nameChn: String(row.name_chn ?? ''),
+        nameEng: String(row.c_name ?? '') || undefined,
+        indexYear: cbdbNumber(row.c_index_year),
+        birthYear: cbdbNumber(row.c_birthyear),
+        deathYear: cbdbNumber(row.c_deathyear),
+        altNames: [],
+        addresses: [],
+        offices: [],
+        entries: [],
+      };
+      if (altCols.has('c_personid') && altCols.has('c_alt_name_chn')) {
+        const kindCol = altTypes.has('c_alt_name_type') && altTypes.has('c_desc_chn')
+          ? 't.c_desc_chn'
+          : 'a.c_alt_name_type';
+        for (const alt of query(
+          `SELECT a.c_alt_name_chn AS name, ${kindCol} AS kind FROM ALTNAME_DATA a ${kindCol.startsWith('t.') ? 'LEFT JOIN ALTNAME_TYPE t ON t.c_alt_name_type = a.c_alt_name_type' : ''} WHERE a.c_personid = ? LIMIT 12`,
+          [personid],
+        )) {
+          person.altNames.push({ name: String(alt.name ?? ''), kind: alt.kind === undefined ? undefined : String(alt.kind) });
+        }
+      }
+      if (addrCols.has('c_personid') && addrCols.has('c_addr_id') && addrCodes.has('c_addr_id') && addrCodes.has('c_name_chn')) {
+        const kindCol = addrCols.has('c_addr_type') && addrCodes.has('c_admin_type') ? 'c.c_admin_type' : 'NULL';
+        for (const addr of query(
+          `SELECT c.c_name_chn AS name, ${kindCol} AS kind FROM BIOG_ADDR_DATA a LEFT JOIN ADDR_CODES c ON c.c_addr_id = a.c_addr_id WHERE a.c_personid = ? LIMIT 12`,
+          [personid],
+        )) {
+          person.addresses.push({ name: String(addr.name ?? ''), kind: addr.kind === undefined || addr.kind === null ? undefined : String(addr.kind) });
+        }
+      }
+      if (postCols.has('c_personid') && postCols.has('c_office_id') && officeCols.has('c_office_id') && officeCols.has('c_office_chn')) {
+        for (const office of query(
+          `SELECT o.c_office_chn AS name, p.c_firstyear AS firstyear, p.c_lastyear AS lastyear FROM POSTED_DATA p LEFT JOIN OFFICE_CODES o ON o.c_office_id = p.c_office_id WHERE p.c_personid = ? LIMIT 12`,
+          [personid],
+        )) {
+          const first = cbdbNumber(office.firstyear);
+          const last = cbdbNumber(office.lastyear);
+          person.offices.push({
+            name: String(office.name ?? ''),
+            years: first !== undefined && last !== undefined ? `${first}–${last}` : first !== undefined ? `${first}–` : undefined,
+          });
+        }
+      }
+      if (entryCols.has('c_personid') && entryCols.has('c_entry_code') && entryCodes.has('c_entry_code') && entryCodes.has('c_entry_chn')) {
+        const yearCol = entryCols.has('c_entry_year') ? 'e.c_entry_year' : 'NULL';
+        for (const entry of query(
+          `SELECT c.c_entry_chn AS name, ${yearCol} AS year FROM ENTRY_DATA e LEFT JOIN ENTRY_CODES c ON c.c_entry_code = e.c_entry_code WHERE e.c_personid = ? LIMIT 12`,
+          [personid],
+        )) {
+          person.entries.push({ name: String(entry.name ?? ''), year: cbdbNumber(entry.year) });
+        }
+      }
+      candidates.push(person);
+    }
+    return { found: true, candidates, dbPath };
+  } finally {
+    try {
+      db.close();
+    } catch {
+      /* best effort */
+    }
+  }
 }

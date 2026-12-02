@@ -9,7 +9,7 @@
 //   node dev/register-smoke.mjs
 
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -203,12 +203,13 @@ function fakeRes() {
 
 const getReq = (url) => ({ method: 'GET', url });
 
-function postReq(payload) {
+function postReq(payload, headers = {}, url = TOGGLE_PATH) {
   const raw = Buffer.from(JSON.stringify(payload));
   const handlers = {};
   const req = {
     method: 'POST',
-    url: TOGGLE_PATH,
+    url: url,
+    headers: headers,
     destroy: () => {},
     on: (event, listener) => {
       handlers[event] = listener;
@@ -472,6 +473,246 @@ await check('search tools refuse an empty query instead of guessing', async () =
   await plugin.apply(ctx.ctx, {});
   await assert.rejects(() => ctx.tools.get('search_scholar_papers').execute({}, exec()));
 });
+
+/* ---- 7. Sources routes and the same-origin guard ------------------------- */
+
+const SOURCES_PATH = '/plugins/dsh-literature-agents/sources';
+
+await check('registers the sources route', () => {
+  route(boot, SOURCES_PATH);
+  assert.ok(boot.effects.map((entry) => entry.label).includes('literature-agents: sources route'));
+});
+
+await check('GET sources answers the public defaults with a masked cookie', async () => {
+  const res = fakeRes();
+  await route(boot, SOURCES_PATH).handler(getReq(SOURCES_PATH), res);
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body, {
+    ncpssd: true,
+    webClues: true,
+    classicLinks: true,
+    cbdbLocal: true,
+    cbdbDbPath: '',
+    ncpssdCookie: { configured: false },
+  });
+});
+
+await check('POST sources saves a patch into a 0600 file and answers masked', async () => {
+  const res = fakeRes();
+  await route(boot, SOURCES_PATH).handler(
+    postReq(
+      {
+        ncpssd: false,
+        classicLinks: false,
+        cbdbDbPath: '/tmp/cbdb.db',
+        ncpssdCookie: 'CP-Flake=secret',
+      },
+      {},
+      SOURCES_PATH,
+    ),
+    res,
+  );
+  assert.equal(res.status, 200);
+  assert.equal(res.body.ncpssd, false);
+  assert.deepEqual(res.body.ncpssdCookie, { configured: true });
+  const raw = readFileSync(join(home, 'dsh-literature-agents', 'sources.json'), 'utf8');
+  assert.ok(raw.includes('CP-Flake=secret'), 'the cookie must live in the local file');
+  const mode = statSync(join(home, 'dsh-literature-agents', 'sources.json')).mode & 0o777;
+  assert.equal(mode, 0o600, 'the config file must be 0600');
+});
+
+await check('GET sources never leaks the stored cookie value', async () => {
+  const res = fakeRes();
+  await route(boot, SOURCES_PATH).handler(getReq(SOURCES_PATH), res);
+  assert.equal(JSON.stringify(res.body).includes('CP-Flake'), false);
+  assert.equal(res.body.ncpssdCookie.configured, true);
+});
+
+await check('an empty cookie clears the stored one', async () => {
+  const res = fakeRes();
+  await route(boot, SOURCES_PATH).handler(postReq({ ncpssdCookie: '' }, {}, SOURCES_PATH), res);
+  assert.deepEqual(res.body.ncpssdCookie, { configured: false });
+});
+
+await check('cross-site POSTs are rejected on both state-changing routes', async () => {
+  const hostile = {
+    origin: 'http://evil.example',
+    host: '127.0.0.1:3080',
+    'sec-fetch-site': 'cross-site',
+  };
+  const res1 = fakeRes();
+  await route(boot, TOGGLE_PATH).handler(postReq({ sessionId: 'x' }, hostile), res1);
+  assert.equal(res1.status, 403);
+  const res2 = fakeRes();
+  await route(boot, SOURCES_PATH).handler(postReq({}, hostile, SOURCES_PATH), res2);
+  assert.equal(res2.status, 403);
+  // An Origin that does not match Host is rejected even without the fetch header.
+  const res3 = fakeRes();
+  await route(boot, SOURCES_PATH).handler(
+    postReq({}, { origin: 'http://evil.example', host: '127.0.0.1:3080' }, SOURCES_PATH),
+    res3,
+  );
+  assert.equal(res3.status, 403);
+});
+
+await check('same-origin POSTs and header-less clients pass the guard', async () => {
+  const same = { origin: 'http://127.0.0.1:3080', host: '127.0.0.1:3080' };
+  const res = fakeRes();
+  await route(boot, SOURCES_PATH).handler(postReq({ ncpssd: true }, same, SOURCES_PATH), res);
+  assert.equal(res.status, 200);
+  const res2 = fakeRes();
+  await route(boot, SOURCES_PATH).handler(postReq({ classicLinks: true }, {}, SOURCES_PATH), res2);
+  assert.equal(res2.status, 200);
+});
+
+/* ---- 8. Tool behaviour over a fully stubbed network ---------------------- */
+
+// Config is read once per module instance, so write it BEFORE importing a
+// fresh copy, then exercise the tools against a stubbed global fetch.
+writeFileSync(
+  join(home, 'dsh-literature-agents', 'sources.json'),
+  JSON.stringify({
+    ncpssd: true,
+    webClues: true,
+    classicLinks: true,
+    cbdbLocal: true,
+    cbdbDbPath: join(home, 'cbdb-mini.db'),
+    ncpssdCookie: 'CP-Flake=stub',
+  }),
+  { mode: 0o600 },
+);
+
+// A minimal CBDB-shaped sqlite dump carrying exactly the tables this plugin reads.
+{
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(join(home, 'cbdb-mini.db'));
+  db.exec(`
+    CREATE TABLE biog_main (c_personid INTEGER PRIMARY KEY, c_name_chn TEXT, c_name TEXT, c_index_year INTEGER, c_birthyear INTEGER, c_deathyear INTEGER);
+    CREATE TABLE ALTNAME_DATA (c_personid INTEGER, c_name_chn TEXT, c_name TEXT, c_alt_name_type_code INTEGER);
+    CREATE TABLE ALTNAME_TYPE (c_alt_name_type_code INTEGER PRIMARY KEY, c_alt_name_type_desc_chn TEXT);
+    CREATE TABLE BIOG_ADDR_DATA (c_personid INTEGER, c_addr_id INTEGER);
+    CREATE TABLE ADDR_CODES (c_addr_id INTEGER PRIMARY KEY, c_name_chn TEXT, c_first_year INTEGER);
+    CREATE TABLE POSTED_DATA (c_personid INTEGER, c_office_id INTEGER, c_firstyear INTEGER);
+    CREATE TABLE OFFICE_CODES (c_office_id INTEGER PRIMARY KEY, c_office_pinyin_alt TEXT);
+    CREATE TABLE ENTRY_DATA (c_personid INTEGER, c_entry_code INTEGER, c_year INTEGER);
+    CREATE TABLE ENTRY_CODES (c_entry_code INTEGER PRIMARY KEY, c_entry_type_desc_chn TEXT);
+    INSERT INTO biog_main VALUES (3767, '苏轼', 'Su Shi', 1037, 1037, 1101);
+    INSERT INTO ALTNAME_DATA VALUES (3767, '苏东坡', 'Su Dongpo', 3);
+    INSERT INTO ALTNAME_TYPE VALUES (3, '字');
+    INSERT INTO BIOG_ADDR_DATA VALUES (3767, 1234);
+    INSERT INTO ADDR_CODES VALUES (1234, '眉州', 1000);
+    INSERT INTO POSTED_DATA VALUES (3767, 42, 1061);
+    INSERT INTO OFFICE_CODES VALUES (42, 'Qianshi Fengxiang Fu');
+    INSERT INTO ENTRY_DATA VALUES (3767, 7, 1057);
+    INSERT INTO ENTRY_CODES VALUES (7, '科举制科');
+  `);
+  db.close();
+}
+
+const netMod = await import('../index.js?net=1');
+const net = makeCtx();
+await netMod.apply(net.ctx, {});
+
+/** Every outbound request the plugin makes under this stub, in order. */
+const calls = [];
+const realFetch = globalThis.fetch;
+globalThis.fetch = async function stubFetch(url, init = {}) {
+  const target = new URL(String(url));
+  calls.push({ host: target.host, pathname: target.pathname, init });
+  const json = (payload) => ({ ok: true, status: 200, json: async () => payload });
+  if (target.host === 'www.ncpssd.org') {
+    return json({
+      data: {
+        total: 2,
+        rows: [
+          {
+            title: '静夜思考',
+            creator: '张三;李四',
+            years: '2020',
+            cbw_name: '历史研究',
+            num: '3',
+            beginpage: '45',
+            endpage: '52',
+            type: '中文期刊文章',
+            issn: '1000-0000',
+            encryptedUrl: 'abc',
+          },
+          { title: '静夜思再考', creator: '无', years: '2019', cbw_name: '文史', type: '中文期刊文章' },
+        ],
+      },
+    });
+  }
+  if (target.host === 'api.crossref.org') {
+    return json({
+      message: {
+        items: [
+          {
+            DOI: '10.1000/x',
+            title: ['测试论文'],
+            author: [{ given: 'A', family: 'B' }],
+            issued: { 'date-parts': [[2021]] },
+            'container-title': ['历史研究'],
+            URL: 'https://doi.org/10.1000/x',
+          },
+        ],
+      },
+    });
+  }
+  if (target.host === 'api.openalex.org') return json({ results: [] });
+  if (target.host === 'www.wikidata.org') {
+    if (target.pathname.includes('Special:EntityData')) {
+      return json({
+        entities: {
+          Q7321: {
+            id: 'Q7321',
+            labels: { zh: { value: '苏轼' } },
+            descriptions: { zh: { value: '北宋文学家' } },
+            claims: {},
+          },
+        },
+      });
+    }
+    const action = target.searchParams.get('action');
+    if (action === 'wbsearchentities') {
+      return json({ search: [{ id: 'Q7321', label: '苏轼', description: '北宋文学家' }] });
+    }
+    return json({});
+  }
+  if (target.host === 'zh.wikisource.org') return json({ query: { search: [] } });
+  throw new Error('stubFetch: unexpected host ' + target.host);
+};
+
+try {
+  await check('search_scholar_papers merges NCPSSD, badges core journals, rides the cookie', async () => {
+    const text = await net.tools.get('search_scholar_papers').execute({ query: '静夜思', limit: 2 }, exec());
+    assert.ok(text.includes('NCPSSD ✓'), text);
+    assert.ok(text.includes('（核心刊白名单）'), text);
+    assert.ok(text.includes('张三'), text);
+    assert.ok(text.includes('中文库入口'), text.slice(0, 400), text);
+    const ncpssd = calls.find((entry) => entry.host === 'www.ncpssd.org');
+    assert.ok(ncpssd, 'NCPSSD must have been called');
+    const headers = ncpssd.init?.headers ?? {};
+    const cookie =
+      typeof headers.get === 'function' ? headers.get('cookie') : (headers.cookie ?? headers.Cookie);
+    assert.equal(cookie, 'CP-Flake=stub', 'the configured cookie must ride along');
+  });
+
+  await check('search_classic_texts appends free full-text platform links', async () => {
+    const text = await net.tools.get('search_classic_texts').execute({ query: '床前明月光' }, exec());
+    assert.ok(text.includes('在线全文平台'), text);
+    assert.ok(text.includes('shidianguji.com'), text);
+  });
+
+  await check('get_scholar_biography attaches the local CBDB dump and an online link', async () => {
+    const text = await net.tools.get('get_scholar_biography').execute({ name: '苏轼' }, exec());
+    assert.ok(text.includes('【CBDB】'), text);
+    assert.ok(text.includes('眉州'), text);
+    assert.ok(text.includes('3767'), text);
+    assert.ok(text.includes('CBDB 在线'), text);
+  });
+} finally {
+  globalThis.fetch = realFetch;
+}
 
 rmSync(home, { recursive: true, force: true });
 

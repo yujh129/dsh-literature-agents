@@ -28,12 +28,18 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   SourceUnavailable,
+  cbdbLookupLocal,
+  cbdbOnlineUrl,
   crossrefDoi,
   extractDoi,
   findOpenAlexAuthorWorks,
+  journalAuthority,
   mergePapers,
+  platformLinks,
   searchCrossref,
+  searchNcpssd,
   searchOpenAlex,
+  siteClueQuery,
   summarizePerson,
   titleSimilarity,
   webSearch,
@@ -289,9 +295,9 @@ ${byDomain}
 ${panels}
 
 文献工具（回答涉及论文、生平、古籍原文、译文或引文时，先调用对应工具取真实数据）：
-- search_scholar_papers：检索论文（Crossref / OpenAlex，网页搜索兜底）
-- get_scholar_biography：查学者生平（Wikidata 权威字段）
-- search_classic_texts / get_classic_text：检索并读取古籍全文（中文维基文库）
+- search_scholar_papers：检索论文（Crossref / OpenAlex / NCPSSD 题录，可附平台入口链接与 site: 线索，网页搜索兜底）
+- get_scholar_biography：查学者生平（Wikidata 权威字段；本机配置 CBDB 本地库时附结构化传记著录）
+- search_classic_texts / get_classic_text：检索并读取古籍全文（中文维基文库；结果可附识典古籍等免费全文平台入口）
 - translate_classic：检索平行文本与旧注后，由古籍翻译家给出今译/英译
 - verify_citation：核验一条引文是否真实存在（DOI/题名比对）
 
@@ -570,7 +576,10 @@ function formatPaper(index, paper) {
     meta.push(`作者：${shown}${paper.authors.length > 6 ? ' 等' : ''}`);
   }
   if (paper.year !== undefined) meta.push(`年份：${paper.year}`);
-  if (paper.venue !== undefined && paper.venue !== '') meta.push(`刊物/出版：${paper.venue}`);
+  if (paper.venue !== undefined && paper.venue !== '') {
+    const badge = journalAuthority(paper.venue);
+    meta.push(`刊物/出版：${paper.venue}${badge !== undefined ? `（${badge}）` : ''}`);
+  }
   if (paper.type !== undefined && paper.type !== '') meta.push(`类型：${paper.type}`);
   if (meta.length > 0) lines.push(`   ${meta.join(' ｜ ')}`);
   const links = [];
@@ -586,6 +595,31 @@ function formatWebHit(index, hit) {
   const lines = [`W${index}. ${hit.title ?? '(无标题)'}`, `   ${hit.url}`];
   if (hit.snippet !== undefined && hit.snippet !== '') lines.push(`   摘要：${hit.snippet}`);
   if (hit.publishedAt !== undefined) lines.push(`   发布：${hit.publishedAt}`);
+  return lines.join('\n');
+}
+
+/** Render one CBDB person as compact readable lines. @param {import('./sources.js').CbdbPerson} person */
+function formatCbdbPerson(person) {
+  const lines = [
+    `- ${person.nameChn}${person.nameEng !== undefined ? `（${person.nameEng}）` : ''} ｜ CBDB 编号 ${person.personid}`,
+  ];
+  const bits = [];
+  const years = [person.birthYear, person.deathYear].filter(Boolean).join('—');
+  if (years !== '') bits.push(`生卒约 ${years}${person.indexYear !== undefined ? `（标准年 ${person.indexYear}）` : ''}`);
+  else if (person.indexYear !== undefined) bits.push(`标准年 ${person.indexYear}`);
+  if (person.altNames.length > 0) {
+    bits.push(`别名 ${person.altNames.slice(0, 5).map((alt) => (alt.kind !== undefined ? `${alt.name}（${alt.kind}）` : alt.name)).join('、')}`);
+  }
+  if (person.addresses.length > 0) {
+    bits.push(`里贯 ${person.addresses.slice(0, 4).map((addr) => (addr.kind !== undefined ? `${addr.name}（${addr.kind}）` : addr.name)).join('、')}`);
+  }
+  if (person.entries.length > 0) {
+    bits.push(`入仕 ${person.entries.slice(0, 3).map((entry) => (entry.year !== undefined ? `${entry.name}（${entry.year}）` : entry.name)).join('、')}`);
+  }
+  if (person.offices.length > 0) {
+    bits.push(`历官 ${person.offices.slice(0, 3).map((office) => (office.years !== undefined ? `${office.name}（${office.years}）` : office.name)).join('、')}`);
+  }
+  if (bits.length > 0) lines.push(`  ${bits.join('；')}`);
   return lines.join('\n');
 }
 
@@ -674,6 +708,99 @@ function setEnabledFor(sessionId, enabled) {
   loadToggleStates();
   toggleStates.set(sessionId, enabled);
   persistToggleStates();
+}
+
+/* -------------------------------------------------------------------------- */
+/* Source configuration (NCPSSD / web clues / CBDB)                            */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Sources and credentials are global (they shape tool behaviour, not one
+ * conversation). Toggles live in `sources.json` next to `toggles.json`.
+ * `ncpssdCookie` is optional: some institutional NCPSSD mirrors require a
+ * session cookie even for bibliographic search. It is stored 0600, injected
+ * only into NCPSSD requests, and never returned by the management API — the
+ * panel only learns whether one is configured.
+ */
+const SOURCES_DEFAULTS = {
+  ncpssd: true,
+  webClues: true,
+  classicLinks: true,
+  cbdbLocal: true,
+  cbdbDbPath: '',
+  ncpssdCookie: '',
+};
+
+/** @type {typeof SOURCES_DEFAULTS | null} */
+let sourcesConfig = null;
+
+function sourcesConfigPath() {
+  const home =
+    typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME !== ''
+      ? process.env.DSH_HOME
+      : join(homedir(), '.dsh');
+  return join(home, 'dsh-literature-agents', 'sources.json');
+}
+
+function loadSourcesConfig() {
+  if (sourcesConfig !== null) return sourcesConfig;
+  sourcesConfig = { ...SOURCES_DEFAULTS };
+  try {
+    const parsed = JSON.parse(readFileSync(sourcesConfigPath(), 'utf8'));
+    if (parsed !== null && typeof parsed === 'object') {
+      for (const key of ['ncpssd', 'webClues', 'classicLinks', 'cbdbLocal']) {
+        if (typeof parsed[key] === 'boolean') sourcesConfig[key] = parsed[key];
+      }
+      if (typeof parsed.cbdbDbPath === 'string' && parsed.cbdbDbPath.length <= 1024) {
+        sourcesConfig.cbdbDbPath = parsed.cbdbDbPath.trim();
+      }
+      if (typeof parsed.ncpssdCookie === 'string' && parsed.ncpssdCookie.length <= 4096) {
+        sourcesConfig.ncpssdCookie = parsed.ncpssdCookie;
+      }
+    }
+  } catch {
+    /* first run: defaults */
+  }
+  return sourcesConfig;
+}
+
+/**
+ * Merge a validated patch into the config and persist it.
+ * @param {Partial<typeof SOURCES_DEFAULTS>} patch
+ * @returns {typeof SOURCES_DEFAULTS}
+ */
+function saveSourcesConfig(patch) {
+  const current = loadSourcesConfig();
+  for (const key of ['ncpssd', 'webClues', 'classicLinks', 'cbdbLocal']) {
+    if (typeof patch[key] === 'boolean') current[key] = patch[key];
+  }
+  if (typeof patch.cbdbDbPath === 'string' && patch.cbdbDbPath.length <= 1024) {
+    current.cbdbDbPath = patch.cbdbDbPath.trim();
+  }
+  if (typeof patch.ncpssdCookie === 'string' && patch.ncpssdCookie.length <= 4096) {
+    current.ncpssdCookie = patch.ncpssdCookie;
+  }
+  try {
+    const file = sourcesConfigPath();
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, `${JSON.stringify(current, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    /* the change still holds for this process; persistence is best effort */
+  }
+  return current;
+}
+
+/** Config shape the panel may see: credentials are masked, never echoed. */
+function publicSourcesConfig() {
+  const config = loadSourcesConfig();
+  return {
+    ncpssd: config.ncpssd,
+    webClues: config.webClues,
+    classicLinks: config.classicLinks,
+    cbdbLocal: config.cbdbLocal,
+    cbdbDbPath: config.cbdbDbPath,
+    ncpssdCookie: { configured: config.ncpssdCookie.trim() !== '' },
+  };
 }
 
 /** Remove whatever the session's gate installed. @param {string} sessionId */
@@ -771,6 +898,32 @@ function readJsonBody(req) {
 }
 
 /**
+ * Same-origin guard for state-changing (POST) routes, mirroring what
+ * dshmarket does for its restart/state endpoints: a browser `fetch` from the
+ * DSH page sends the request's origin, so a cross-site form or another page's
+ * script is rejected by comparing `Origin` with the `Host` header, and any
+ * explicitly cross-site navigation is rejected up front. Requests without
+ * either header (curl from the same machine, plugin smoke tests) pass.
+ * @param {import('node:http').IncomingMessage} req
+ * @returns {boolean} true when the request may proceed
+ */
+function sameOriginAllowed(req) {
+  if (typeof req.headers['sec-fetch-site'] === 'string' && req.headers['sec-fetch-site'] === 'cross-site') {
+    return false;
+  }
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+  if (origin !== '') {
+    const host = typeof req.headers.host === 'string' ? req.headers.host : '';
+    try {
+      return host !== '' && new URL(origin).host === host;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Serve the two routes the composer button uses. The button is the only caller:
  * flipping availability is a user act, not an agent act, so no tool exposes it.
  * @param {import('@deepseek-ai/cordis').Context} ctx
@@ -807,6 +960,10 @@ function registerToggleRoutes(ctx) {
           handler: async (req, res) => {
             if (req.method !== 'POST') {
               sendJson(res, 405, { error: 'POST only' });
+              return;
+            }
+            if (!sameOriginAllowed(req)) {
+              sendJson(res, 403, { error: 'cross-origin request rejected' });
               return;
             }
             const body = await readJsonBody(req);
@@ -852,6 +1009,43 @@ function registerToggleRoutes(ctx) {
           },
         }),
       'literature-agents: toggle route',
+    );
+    ctx.effect(
+      () =>
+        server.register({
+          kind: 'exact',
+          path: `${TOGGLE_ROUTE}/sources`,
+          handler: async (req, res) => {
+            if (req.method === 'GET') {
+              sendJson(res, 200, publicSourcesConfig());
+              return;
+            }
+            if (req.method !== 'POST') {
+              sendJson(res, 405, { error: 'GET or POST only' });
+              return;
+            }
+            if (!sameOriginAllowed(req)) {
+              sendJson(res, 403, { error: 'cross-origin request rejected' });
+              return;
+            }
+            const body = await readJsonBody(req);
+            if (body === undefined) {
+              sendJson(res, 400, { error: 'invalid JSON body' });
+              return;
+            }
+            /** @type {Record<string, unknown>} */
+            const patch = {};
+            for (const key of ['ncpssd', 'webClues', 'classicLinks', 'cbdbLocal']) {
+              if (typeof body?.[key] === 'boolean') patch[key] = body[key];
+            }
+            if (typeof body?.cbdbDbPath === 'string') patch.cbdbDbPath = body.cbdbDbPath;
+            // Empty string clears the cookie; `undefined` keeps the stored one.
+            if (typeof body?.ncpssdCookie === 'string') patch.ncpssdCookie = body.ncpssdCookie;
+            saveSourcesConfig(patch);
+            sendJson(res, 200, publicSourcesConfig());
+          },
+        }),
+      'literature-agents: sources route',
     );
   };
 
@@ -1044,7 +1238,7 @@ export function apply(ctx, rawConfig) {
   registerTool({
     name: 'search_scholar_papers',
     description:
-      'Search real scholarly papers by topic and/or author through Crossref and OpenAlex (structured metadata with DOI), with host web search as a labelled fallback when the structured sources fail or return nothing. Returns titles, authors, year, venue, DOI and links. Use it instead of recalling papers from memory; never invent a citation.',
+      'Search real scholarly papers by topic and/or author through Crossref, OpenAlex and the NCPSSD Chinese bibliographic index (structured metadata with DOI where available), with host web search and site: platform clues as labelled fallbacks. Chinese-language humanities papers are covered mainly by the NCPSSD source; core-journal venues are badged from a curated whitelist. Returns titles, authors, year, venue, DOI and links, plus platform entry links when results are thin. Use it instead of recalling papers from memory; never invent a citation.',
     parameters: parameterSchema({
       query: {
         type: 'string',
@@ -1100,6 +1294,21 @@ export function apply(ctx, rawConfig) {
         tasks.push(findOpenAlexAuthorWorks({ name: author, limit: limit + 2, signal: exec.signal }));
         labels.push('OpenAlex 作者作品');
       }
+      const sources = loadSourcesConfig();
+      if (sources.ncpssd) {
+        // One user-initiated NCPSSD query: the topic when a query is given,
+        // otherwise the author name (field-level search on the author index).
+        tasks.push(
+          searchNcpssd({
+            query: query !== '' ? query : author,
+            field: query !== '' ? 'auto' : 'author',
+            limit: limit + 2,
+            signal: exec.signal,
+            cookie: sources.ncpssdCookie.trim() !== '' ? sources.ncpssdCookie : undefined,
+          }),
+        );
+        labels.push('NCPSSD');
+      }
 
       const settled = await Promise.allSettled(tasks);
       /** @type {Array<{ source: string, ok: boolean, detail?: string }>} */
@@ -1110,6 +1319,7 @@ export function apply(ctx, rawConfig) {
           report.push({ source: labels[index], ok: true });
           const value = outcome.value;
           if (Array.isArray(value)) groups.push(value);
+          else if (Array.isArray(value?.papers)) groups.push(value.papers);
           else if (Array.isArray(value?.works)) groups.push(value.works);
         } else {
           report.push({ source: labels[index], ok: false, detail: failureDetail(outcome.reason) });
@@ -1134,23 +1344,47 @@ export function apply(ctx, rawConfig) {
           report.push({ source: '网页搜索', ok: false, detail: failureDetail(error) });
         }
       }
+      // site: clues against the Chinese platforms: the search engine does the
+      // crawling, we only consume its hit list as unverified leads.
+      let platformClues = [];
+      if (sources.webClues && (policy === 'web' || (policy === 'auto' && papers.length === 0))) {
+        try {
+          platformClues = await webSearch(ctx, {
+            query: siteClueQuery('scholar', searchText),
+            maxResults: 5,
+            signal: exec.signal,
+          });
+          report.push({ source: '平台线索(site:)', ok: true });
+        } catch (error) {
+          report.push({ source: '平台线索(site:)', ok: false, detail: failureDetail(error) });
+        }
+      }
 
       const trimmedPapers = papers.slice(0, limit);
       const lines = [
         `【论文检索】${searchText}${yearFrom !== undefined || yearTo !== undefined ? `（${yearFrom ?? ''}-${yearTo ?? ''}）` : ''}`,
         renderSourceReport(report),
-        `检索时间：${nowStamp()} ｜ 结构化记录 ${papers.length} 条，返回 ${trimmedPapers.length} 条${webHits.length > 0 ? `，网页线索 ${webHits.length} 条` : ''}`,
+        `检索时间：${nowStamp()} ｜ 结构化记录 ${papers.length} 条，返回 ${trimmedPapers.length} 条${webHits.length > 0 ? `，网页线索 ${webHits.length} 条` : ''}${platformClues.length > 0 ? `，平台线索 ${platformClues.length} 条` : ''}`,
       ];
-      if (trimmedPapers.length === 0 && webHits.length === 0) {
+      if (trimmedPapers.length === 0 && webHits.length === 0 && platformClues.length === 0) {
         lines.push(
           '',
           '未检得匹配记录。可尝试：放宽年份、改用英文/拼音作者名、减少关键词，或改用 search_classic_texts 查原始文献。',
         );
+        lines.push('', '中文库入口（在你的浏览器打开，登录后可全文）：');
+        lines.push(...platformLinks('scholar', searchText).map((link) => `- ${link.name}：${link.url}${link.note !== undefined ? `（${link.note}）` : ''}`));
         return lines.join('\n');
       }
       if (trimmedPapers.length > 0) {
         lines.push('', '结构化记录（DOI 可直接核验）：');
         lines.push(...trimmedPapers.map((paper, index) => formatPaper(index + 1, paper)));
+      }
+      if (platformClues.length > 0) {
+        lines.push(
+          '',
+          '平台线索（对 CNKI/万方/NCPSSD 站内页的搜索命中，仅作线索，未核验）：',
+          ...platformClues.map((hit, index) => formatWebHit(index + 1, hit)),
+        );
       }
       if (webHits.length > 0) {
         lines.push(
@@ -1158,6 +1392,10 @@ export function apply(ctx, rawConfig) {
           '网页线索（仅作检索线索，未核验；须逐条用 DOI/馆藏或原文核对后才能引用）：',
           ...webHits.map((hit, index) => formatWebHit(index + 1, hit)),
         );
+      }
+      if (trimmedPapers.length < 3) {
+        lines.push('', '中文库入口（结构化记录较少时备用；在你的浏览器打开，登录后可全文）：');
+        lines.push(...platformLinks('scholar', searchText).map((link) => `- ${link.name}：${link.url}${link.note !== undefined ? `（${link.note}）` : ''}`));
       }
       lines.push(
         '',
@@ -1170,7 +1408,7 @@ export function apply(ctx, rawConfig) {
   registerTool({
     name: 'get_scholar_biography',
     description:
-      "Look up a scholar's or historical figure's biography from Wikidata (birth/death, places, occupations, fields, education, employers, awards, notable works) and list their works through OpenAlex. Each fact carries its Wikidata property id, and unresolved candidates are listed so the user can disambiguate. Use it for 生平 questions; do not write biographies from memory.",
+      "Look up a scholar's or historical figure's biography from Wikidata (birth/death, places, occupations, fields, education, employers, awards, notable works) and list their works through OpenAlex. When a local CBDB (China Biographical Database) SQLite dump is configured in the management panel, structured entries (alternates names, native places, offices, entry into office) are attached as a labelled section, and a CBDB online deep link is always included. Each Wikidata fact carries its property id, and unresolved candidates are listed so the user can disambiguate. Use it for 生平 questions; do not write biographies from memory.",
     parameters: parameterSchema({
       name: {
         type: 'string',
@@ -1227,6 +1465,26 @@ export function apply(ctx, rawConfig) {
         report.push({ source: 'Wikidata', ok: false, detail: failureDetail(error) });
       }
 
+      // CBDB enrichment (optional): needs a locally downloaded SQLite dump from
+      // the CBDB project; configured through the management panel. It is tried
+      // regardless of the Wikidata outcome so the fallback path can use it too.
+      const sources = loadSourcesConfig();
+      /** @type {import('./sources.js').CbdbPerson[] | undefined} */
+      let cbdbPersons;
+      if (sources.cbdbLocal && sources.cbdbDbPath !== '') {
+        try {
+          const lookup = await cbdbLookupLocal({ dbPath: sources.cbdbDbPath, name: personName });
+          cbdbPersons = lookup.found ? lookup.candidates : [];
+          report.push({
+            source: 'CBDB 本地库',
+            ok: true,
+            detail: lookup.found ? `${lookup.candidates.length} 位候选` : '未收录该人名',
+          });
+        } catch (error) {
+          report.push({ source: 'CBDB 本地库', ok: false, detail: failureDetail(error) });
+        }
+      }
+
       if (entity === undefined) {
         let hits = [];
         try {
@@ -1239,7 +1497,7 @@ export function apply(ctx, rawConfig) {
         } catch (error) {
           report.push({ source: '网页搜索', ok: false, detail: failureDetail(error) });
         }
-        return [
+        const fallbackLines = [
           `【学人生平】${personName}`,
           renderSourceReport(report),
           'Wikidata 查询失败，以下仅为网页线索，未核验，不能作为生平事实直接引用：',
@@ -1247,7 +1505,17 @@ export function apply(ctx, rawConfig) {
           ...(hits.length > 0
             ? hits.map((hit, index) => formatWebHit(index + 1, hit))
             : ['未检得可用线索。请改用 verify_citation 或直接查询权威工具书。']),
-        ].join('\n');
+        ];
+        if (cbdbPersons !== undefined && cbdbPersons.length > 0) {
+          fallbackLines.push(
+            '',
+            '【CBDB】（中国历代人物传记资料库，本地数据库，结构化著录）：',
+            ...cbdbPersons.slice(0, 3).map(formatCbdbPerson),
+            '  CBDB 数据由哈佛 CBDB 项目维护；写入文稿前仍须与原始史料核对。',
+          );
+        }
+        fallbackLines.push('', `- CBDB 在线：${cbdbOnlineUrl(personName)}（人名直链人物页，浏览器打开）`);
+        return fallbackLines.join('\n');
       }
 
       const person = await summarizePerson({ entity, signal: exec.signal });
@@ -1257,6 +1525,7 @@ export function apply(ctx, rawConfig) {
       const authority = [`Wikidata：${person.wikidataUrl}`];
       if (person.wikipediaUrl !== undefined) authority.push(`维基百科：${person.wikipediaUrl}（本机网络可能不可达，仅作引用地址）`);
       if (person.wikisourceUrl !== undefined) authority.push(`维基文库作者页：${person.wikisourceUrl}`);
+      authority.push(`CBDB 在线：${cbdbOnlineUrl(personName)}（人名直链人物页，浏览器打开）`);
       lines.push('权威链接：', ...authority.map((item) => `- ${item}`));
       lines.push('');
 
@@ -1296,6 +1565,15 @@ export function apply(ctx, rawConfig) {
         }
       }
 
+      if (cbdbPersons !== undefined && cbdbPersons.length > 0) {
+        lines.push(
+          '',
+          '【CBDB】（中国历代人物传记资料库，本地数据库，结构化著录）：',
+          ...cbdbPersons.slice(0, 3).map(formatCbdbPerson),
+          '  CBDB 数据由哈佛 CBDB 项目维护；字段为结构化著录但非原始史料，写入文稿前请与年谱、墓志等核对。',
+        );
+      }
+
       if (candidates.length > 1) {
         lines.push(
           '',
@@ -1316,7 +1594,7 @@ export function apply(ctx, rawConfig) {
   registerTool({
     name: 'search_classic_texts',
     description:
-      'Full-text search classical Chinese texts in Chinese Wikisource (zh.wikisource.org): 二十四史、诸子、文集、佛典等. Returns page titles, plain-text snippets, and article URLs. Use it to find the source of a quotation, an edition, or a parallel passage. Falls back to host web search (labelled as leads) only when Wikisource is unreachable.',
+      'Full-text search classical Chinese texts in Chinese Wikisource (zh.wikisource.org): 二十四史、诸子、文集、佛典等. Returns page titles, plain-text snippets, and article URLs, plus entry links to free full-text platforms (识典古籍, ctext) for cross-checking editions. Use it to find the source of a quotation, an edition, or a parallel passage. Falls back to host web search (labelled as leads) only when Wikisource is unreachable.',
     parameters: parameterSchema({
       query: {
         type: 'string',
@@ -1350,13 +1628,18 @@ export function apply(ctx, rawConfig) {
           });
           report.push({ source: '网页搜索', ok: true });
           if (fallback.length > 0) {
-            return [
+            const lines = [
               `【古籍检索】${query}`,
               renderSourceReport(report),
               '维基文库未直接命中，以下为网页线索（未核验）：',
               '',
               ...fallback.map((hit, index) => formatWebHit(index + 1, hit)),
-            ].join('\n');
+            ];
+            if (loadSourcesConfig().classicLinks) {
+              lines.push('', '在线全文平台（免费可读，在你的浏览器打开核对）：');
+              lines.push(...platformLinks('classic', query).map((link) => `- ${link.name}：${link.url}${link.note !== undefined ? `（${link.note}）` : ''}`));
+            }
+            return lines.join('\n');
           }
         } catch (error) {
           report.push({ source: '网页搜索', ok: false, detail: failureDetail(error) });
@@ -1369,6 +1652,10 @@ export function apply(ctx, rawConfig) {
       ];
       if (hits.length === 0) {
         lines.push('', '未检得。可尝试换用书名、篇名或原文中的连续字串（维基文库全文检索对长句更敏感）。');
+        if (loadSourcesConfig().classicLinks) {
+          lines.push('', '在线全文平台（免费可读，在你的浏览器打开检索）：');
+          lines.push(...platformLinks('classic', query).map((link) => `- ${link.name}：${link.url}${link.note !== undefined ? `（${link.note}）` : ''}`));
+        }
         return lines.join('\n');
       }
       lines.push('');
@@ -1377,6 +1664,10 @@ export function apply(ctx, rawConfig) {
         if (hit.snippet !== '') lines.push(`   摘要：${hit.snippet}`);
       });
       lines.push('', '下一步：用 get_classic_text 读取命中的页面全文（可能需要按卷拆分阅读）。');
+      if (loadSourcesConfig().classicLinks) {
+        lines.push('需要比对本子或维基文库缺卷时，也可在下列平台按书名检索（免费可读）：');
+        lines.push(...platformLinks('classic', query).map((link) => `- ${link.name}：${link.url}${link.note !== undefined ? `（${link.note}）` : ''}`));
+      }
       return lines.join('\n');
     },
   });

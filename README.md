@@ -109,9 +109,11 @@ dsh plugin --profile web remove dsh-literature-agents
 
 典型链路：`search_classic_texts` → `get_classic_text` → `translate_classic`；证据不足时工具会明说「未检得」，而不是编一条出处。
 
-## 输入区「古籍」开关
+## 输入区「古籍」开关与「数据源」面板
 
-输入框左侧工具行有一个「古籍」开关（槽位 `conversation.input.left`，id `literature-toggle`，详见 `client.js`）：
+输入框左侧工具行有两个按钮（槽位 `conversation.input.left`，详见 `client.js`）：
+
+**「古籍」开关**（id `literature-toggle`，order 20）：
 
 - **开（品牌色圆点）**：本对话可调用 9 个文献工具，系统提示中含专家引导段。
 - **关（灰色圆点）**：在该会话的 Agent 上下文里 `tools.restrict({ deny })` 隐藏全部 9 个工具并移除引导段；其他对话不受影响。
@@ -120,7 +122,14 @@ dsh plugin --profile web remove dsh-literature-agents
 - 切换立即作用于该会话的 Agent；若某一轮正在生成，从下一模型步开始生效。
 - 这是**用户专属**操作：不提供对应的 Agent 工具，模型无法自行开关。
 
-门控与两个路由都在 `index.js`：`GET /plugins/dsh-literature-agents/state?session=<id>`、`POST /plugins/dsh-literature-agents/toggle`。没有 Web 服务（如纯 TUI）时按钮不存在，工具照常可用。
+**「数据源」面板**（id `literature-panel-entry`，order 21，齿轮按钮）：
+
+- 四个源开关：NCPSSD 中文期刊题录、平台线索（site: 搜索）、古籍全文平台入口、CBDB 本地库。
+- CBDB SQLite 文件路径：指向 [CBDB 项目](https://projects.iq.harvard.edu/cbdb) 的 SQLite dump（自行下载，只读打开）；留空关闭。
+- NCPSSD cookie（可选）：机构镜像需要登录时粘贴完整 Cookie 请求头。**只写不回显**——保存后宿主只返回 `{configured: true}`，「清除 cookie」发送空串覆盖；配置文件 `sources.json` 以 `0600` 权限存在 `~/.dsh/dsh-literature-agents/`。
+- 改动保存后下一轮对话生效；`GET /plugins/dsh-literature-agents/sources` 读取（脱敏），`POST` 保存。
+
+门控与路由都在 `index.js`：`GET /plugins/dsh-literature-agents/state?session=<id>`、`POST …/toggle`、`GET|POST …/sources`。两个 POST 路由都做同源校验（拒绝 `sec-fetch-site: cross-site` 与 `Origin`/`Host` 不匹配的请求），与 dshmarket 的写路由同一策略。没有 Web 服务（如纯 TUI）时按钮不存在，工具照常可用。
 
 ## 技能
 
@@ -154,32 +163,49 @@ dsh plugin --profile web remove dsh-literature-agents
 
 ## 开发自检
 
-三个离线测试（不联网、不写用户状态、不装依赖）：
+三个离线测试（不联网、不写用户状态、不装依赖；`dev/register-smoke.mjs` 用假 fetch 与迷你 CBDB SQLite 模拟全部外部源）：
 
 ```sh
 npm test                 # 全部
 npm run smoke:manifest   # package.json / cordis.patch.yml / locale / SKILL.md / README 是否满足市场与宿主约定
-npm run smoke:host       # index.js：9 个工具的参数是合法 JSON Schema，开关路由与门控行为
-npm run smoke:client     # client.js：模块 id、槽位注册与开关状态机（含失败重试）
+npm run smoke:host       # index.js：9 个工具的参数是合法 JSON Schema，开关 / sources 路由（含同源校验与 cookie 脱敏）、门控、三个工具的源接线
+npm run smoke:client     # client.js：模块 id、槽位注册、开关状态机（含失败重试）、数据源面板（保存 / cookie 只写不回显）
 ```
 
 `dev/` 不在 `files` 里，不会被发布出去。
 
 ## 数据源与网络
 
-- 必需：Crossref、OpenAlex、Wikidata、中文维基文库。
-- 可选：宿主网页搜索服务，仅作兜底与线索。
+三个学术工具的中文数据面，由「数据源」面板控制（见上文），源适配器集中在 `sources.js`：
+
+**题录（`search_scholar_papers`）**
+
+- 基础源：Crossref、OpenAlex（中英文都查）。
+- NCPSSD（国家哲学社会科学文献中心，[www.ncpssd.org](https://www.ncpssd.org)）：免登录的中文期刊题录检索，补 Crossref/OpenAlex 对中文刊的覆盖缺口。请求与响应均为公开网页接口的表单形式；对每秒频控做了 1.5s 节流与 10 分钟结果缓存；该站的 `robots.txt` 对 `/searchHandler/` 有 `Disallow`，故插件只在**用户主动发起检索**时调用一次、不批量抓取，面板可整体关闭。
+- 期刊白名单打标：命中约 40 种史学 / 古典文献 / 文学 / 语言 / 哲学核心刊（《历史研究》《中国语文》《文史》等）时在条目后标注「核心刊白名单」。
+- 平台线索（site: 搜索）：结果稀薄（<3 条）或策略要求网页线索时，给出 CNKI / 万方 / 维普 / NCPSSD 的 `site:` 检索式。CNKI、万方、维普的结果页均为 JS 渲染且有频控 / 签名 / 反爬（curl 412），**插件不做抓取，只给入口链接**。
+
+**生平（`get_scholar_biography`）**
+
+- 基础源：Wikidata（结构与标签）、维基百科 / 维基文库链接。
+- CBDB：两路——①本地 SQLite（面板填路径，Harvard CBDB 项目 dump，只读打开，缺表缺列自动跳过）；②人名直链 `cbdb.fas.harvard.edu/cbdbapi/person.php?name=`（在线页无 JSON，仅作深链）。
+
+**古籍（`search_classic_texts` / `get_classic_text`）**
+
+- 主源：中文维基文库。
+- 平台入口：识典古籍（`shidianguji.com/search/关键词`，免费免登录可读全文）、ctext、殆知阁。识典正文不在 SSR 且有风控，插件只给检索 / 书目深链，不抓正文。
 - 已知不可达（作者本机实测）：zh.wikipedia.org、ctext.org、Semantic Scholar、Gutendex；这些源不参与主链路，只在输出中作为引用地址出现。
-- Wikimedia 在共享 IP 上常见 `403 Too Many Reqs`：插件对 403/429 做三次退避重试，仍失败时如实降级并给出网页线索。
+
+所有源的可选降级：宿主网页搜索服务仅作兜底与线索；Wikimedia 在共享 IP 上常见 `403 Too Many Reqs`，插件对 403/429 做三次退避重试，仍失败时如实降级并给出网页线索。
 
 ## 目录
 
 | 文件 | 内容 |
 | --- | --- |
-| `index.js` | 工具、系统提示、专家 / 评审团运行逻辑、会话门控与两条开关路由、`literatureSkills` 服务 |
-| `client.js` | Web 客户端：输入区「古籍」开关 |
+| `index.js` | 工具、系统提示、专家 / 评审团运行逻辑、会话门控、开关与数据源路由、`literatureSkills` 服务 |
+| `client.js` | Web 客户端：输入区「古籍」开关 +「数据源」设置面板 |
 | `experts.js` | 专家与评审团数据（纯数据，便于增删） |
-| `sources.js` | 数据源适配器（Crossref / OpenAlex / Wikidata / Wikisource / 网页） |
+| `sources.js` | 数据源适配器（Crossref / OpenAlex / NCPSSD / Wikidata / Wikisource / CBDB / 平台入口与 site: 线索） |
 | `skills/literature-research/SKILL.md` | 研究协议 |
 | `cordis.patch.yml` | 两条 Host 行：插件本体 + 技能目录 |
 | `locale/*.json`、`icon.svg` | 插件管理器显示元数据 |
@@ -193,6 +219,7 @@ npm run smoke:client     # client.js：模块 id、槽位注册与开关状态�
 
 ## 更新日志
 
+- **1.0.3** — 中文数据面扩展：`search_scholar_papers` 接入 NCPSSD 免登录题录检索（节流 + 缓存 + 核心刊白名单打标）、`get_scholar_biography` 接入 CBDB（本地 SQLite 只读查询 + 人名在线深链）、`search_classic_texts` 增加识典古籍 / ctext 等全文平台入口；CNKI / 万方 / 维普因反爬与频控只给 site: 入口链接，不做抓取。新增输入区「数据源」设置面板（源开关、CBDB 路径、NCPSSD cookie 只写不回显，`sources.json` 以 0600 存储），`GET|POST …/sources` 路由带同源校验。
 - **1.0.2** — 修复专家召唤 / 评审团在新内核上失效：`SubagentActivationSpec` 自 0.2.1-rc.3 起扁平化（任务选项直接挂在 spec 上，嵌套 `request` 已移除），本版改为扁平形状并保留 legacy `request` 镜像。已在 DSH 0.2.2-rc.5 真实宿主上验证。
 - **1.0.1** — 对齐 0.2.2：用 `ctx.subagents.getProvider()` 探测替代已移除的 `list()`；市场标准 README；三套离线自检。
 

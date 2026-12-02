@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 
 const SLOT = 'conversation.input.left';
 const ENTRY_ID = 'literature-toggle';
+const ENTRY_PANEL = 'literature-panel-entry';
 const ROUTE = '/plugins/dsh-literature-agents';
 
 let failures = 0;
@@ -101,8 +102,22 @@ function createHarness() {
   harness.draw = () => {
     harness.cursor = 0;
     harness.renders += 1;
-    harness.tree = harness.Component(harness.props);
+    harness.tree = harness.renderNode(harness.Component(harness.props));
     return harness.tree;
+  };
+
+  // Real React invokes nested function components during render; this walk
+  // does the same so components like the panel (a child of the gear entry)
+  // materialise. Hook positions stay stable because the tree shape is stable.
+  harness.renderNode = (node) => {
+    if (Array.isArray(node)) return node.map(harness.renderNode);
+    if (node === null || typeof node !== 'object') return node;
+    if (typeof node.type === 'function') return harness.renderNode(node.type(node.props ?? {}));
+    return {
+      type: node.type,
+      props: node.props,
+      children: (node.children ?? []).map(harness.renderNode),
+    };
   };
 
   harness.mount = (Component, props) => {
@@ -182,26 +197,34 @@ await check('the factory contributes one slot and no more', () => {
 });
 
 let injectedSlot;
-let registered;
-let Component;
+const registered = [];
+const components = [];
 const slots = {
   inject(name, callback) {
     injectedSlot = name;
-    callback();
+    const dispose = callback();
+    assert.equal(typeof dispose, 'function', 'the inject callback must return a disposer');
   },
   register(entry, component) {
-    registered = entry;
-    Component = component;
+    registered.push(entry);
+    components.push(component);
     return () => {};
   },
 };
 
-await check('apply registers the composer entry', () => {
+await check('apply registers both composer entries', () => {
   module.apply({ slots });
   assert.equal(injectedSlot, SLOT);
-  assert.deepEqual(registered, { name: SLOT, id: ENTRY_ID, order: 20 });
-  assert.equal(typeof Component, 'function');
+  assert.deepEqual(registered, [
+    { name: SLOT, id: ENTRY_ID, order: 20 },
+    { name: SLOT, id: ENTRY_PANEL, order: 21 },
+  ]);
+  assert.equal(typeof components[0], 'function');
+  assert.equal(typeof components[1], 'function');
 });
+
+const Component = components[0];
+const GearEntry = components[1];
 
 /* ---- 2. First paint and Host read -------------------------------------- */
 
@@ -255,15 +278,16 @@ await check('a click posts the toggle and follows the answer', async () => {
 await check('a failed read shows the retry hint and retries with GET', async () => {
   const failing = createHarness();
   const module2 = loaded.factory(() => failing.react);
-  let retryComponent;
+  const retryComponents = [];
   module2.apply({
     slots: {
       inject: (name, callback) => callback(),
       register: (entry, component) => {
-        retryComponent = component;
+        retryComponents.push(component);
       },
     },
   });
+  const retryComponent = retryComponents[0];
   responder = offline;
   const before = requests.length;
   failing.mount(retryComponent, { sessionId: 'session-2' });
@@ -282,15 +306,16 @@ await check('a failed read shows the retry hint and retries with GET', async () 
 await check('no session id keeps the button inert and silent', async () => {
   const idle = createHarness();
   const module3 = loaded.factory(() => idle.react);
-  let idleComponent;
+  const idleComponents = [];
   module3.apply({
     slots: {
       inject: (name, callback) => callback(),
       register: (entry, component) => {
-        idleComponent = component;
+        idleComponents.push(component);
       },
     },
   });
+  const idleComponent = idleComponents[0];
   const before = requests.length;
   idle.mount(idleComponent, {});
   await idle.settle();
@@ -313,6 +338,143 @@ await check('styles, glyph and label are inline, theme-token based', () => {
   assert.equal(svg.props['aria-hidden'], 'true');
   assert.equal(nodes(svg, (node) => node.type === 'path').length, 3);
   assert.ok(textsOf(harness.tree).includes('古籍'));
+});
+
+/* ---- 6. The data-source panel ------------------------------------------- */
+
+const sourcesBody = {
+  ncpssd: true,
+  webClues: true,
+  classicLinks: true,
+  cbdbLocal: true,
+  cbdbDbPath: '',
+  ncpssdCookie: { configured: false },
+};
+
+/**
+ * Each panel test needs its own bundle instance: the factory closes over the
+ * `React` it is given, so a component mounted on harness X must come from a
+ * factory bound to X's react, or its state updates land elsewhere.
+ */
+function bootGear(harness) {
+  const gearComponents = [];
+  loaded.factory(() => harness.react).apply({
+    slots: {
+      inject: (name, callback) => callback(),
+      register: (entry, component) => {
+        gearComponents.push(component);
+        return () => {};
+      },
+    },
+  });
+  const gear = gearComponents[1];
+  assert.equal(typeof gear, 'function', 'the gear entry is missing');
+  return gear;
+}
+
+await check('the gear opens a panel that reads GET /sources', async () => {
+  responder = json(sourcesBody);
+  const panel = createHarness();
+  panel.mount(bootGear(panel), {});
+  await panel.settle();
+  const gear = one(
+    panel.tree,
+    (node) => node.type === 'button' && node.props['aria-label'] === '数据源设置',
+  );
+  assert.equal(gear.props['data-on'], '0');
+  assert.equal(nodes(panel.tree, (node) => node.props?.role === 'dialog').length, 0, 'closed at first');
+  gear.props.onClick();
+  await panel.settle();
+  assert.equal(nodes(panel.tree, (node) => node.props?.role === 'dialog').length, 1, 'open after click');
+  const get = requests
+    .filter((entry) => entry.options.method === undefined && String(entry.url).endsWith('/sources'))
+    .pop();
+  assert.ok(get, 'no GET /sources was sent');
+  const checkboxes = nodes(panel.tree, (node) => node.type === 'input' && node.props.type === 'checkbox');
+  assert.equal(checkboxes.length, 4, 'four source switches');
+  assert.ok(
+    nodes(panel.tree, (node) => node.type === 'input' && node.props.type === 'text').length >= 1,
+    'CBDB path field',
+  );
+  assert.ok(nodes(panel.tree, (node) => node.type === 'textarea').length === 1, 'cookie field');
+  // Closed panel mounts no dialog back.
+  one(panel.tree, (node) => node.type === 'button' && node.props['aria-label'] === '关闭').props.onClick();
+  await panel.settle();
+  assert.equal(nodes(panel.tree, (node) => node.props?.role === 'dialog').length, 0);
+});
+
+await check('saving posts the switches and path, without an untouched cookie', async () => {
+  responder = json(sourcesBody);
+  const panel = createHarness();
+  panel.mount(bootGear(panel), {});
+  await panel.settle();
+  one(panel.tree, (node) => node.type === 'button' && node.props['aria-label'] === '数据源设置').props.onClick();
+  await panel.settle();
+  // Flip one switch and type a CBDB path, settling so the click below sees the
+  // fresh render (real React re-renders between events too).
+  const checkboxes = nodes(panel.tree, (node) => node.type === 'input' && node.props.type === 'checkbox');
+  checkboxes[0].props.onChange({ target: { checked: false } });
+  const pathField = one(panel.tree, (node) => node.type === 'input' && node.props.type === 'text');
+  pathField.props.onChange({ target: { value: '/tmp/cbdb.db' } });
+  await panel.settle();
+  const before = requests.length;
+  const save = one(
+    panel.tree,
+    (node) => node.type === 'button' && textsOf(node).includes('保存'),
+  );
+  save.props.onClick();
+  await panel.settle();
+  const post = requests
+    .slice(before)
+    .find((entry) => entry.options.method === 'POST' && String(entry.url).endsWith('/sources'));
+  assert.ok(post, 'no POST /sources was sent');
+  const body = JSON.parse(post.options.body);
+  assert.equal(body.ncpssd, false);
+  assert.equal(body.webClues, true);
+  assert.equal(body.classicLinks, true);
+  assert.equal(body.cbdbLocal, true);
+  assert.equal(body.cbdbDbPath, '/tmp/cbdb.db');
+  assert.equal('ncpssdCookie' in body, false, 'an untouched cookie must not be rewritten');
+  assert.ok(textsOf(panel.tree).some((text) => text.includes('已保存')), 'no saved status shown');
+});
+
+await check('the cookie is write-only: paste posts it, clear empties it', async () => {
+  responder = json(Object.assign({}, sourcesBody, { ncpssdCookie: { configured: true } }));
+  const panel = createHarness();
+  panel.mount(bootGear(panel), {});
+  await panel.settle();
+  one(panel.tree, (node) => node.type === 'button' && node.props['aria-label'] === '数据源设置').props.onClick();
+  await panel.settle();
+  const textarea = one(panel.tree, (node) => node.type === 'textarea');
+  textarea.props.onChange({ target: { value: 'CP-Flake=x' } });
+  await panel.settle();
+  const before = requests.length;
+  one(panel.tree, (node) => node.type === 'button' && textsOf(node).includes('保存')).props.onClick();
+  await panel.settle();
+  const post = requests
+    .slice(before)
+    .find((entry) => entry.options.method === 'POST' && String(entry.url).endsWith('/sources'));
+  assert.ok(post, 'no POST /sources was sent');
+  assert.equal(JSON.parse(post.options.body).ncpssdCookie, 'CP-Flake=x');
+  assert.ok(textsOf(panel.tree).some((text) => text.includes('不回显')), 'masked hint missing');
+  // Clearing sends an empty string and the field resets.
+  const clear = one(
+    panel.tree,
+    (node) => node.type === 'button' && textsOf(node).includes('清除 cookie'),
+  );
+  const beforeClear = requests.length;
+  clear.props.onClick();
+  await panel.settle();
+  const cleared = requests
+    .slice(beforeClear)
+    .find((entry) => entry.options.method === 'POST' && String(entry.url).endsWith('/sources'));
+  assert.ok(cleared, 'no clear POST');
+  assert.equal(JSON.parse(cleared.options.body).ncpssdCookie, '');
+  assert.equal(
+    one(panel.tree, (node) => node.type === 'textarea').props.value,
+    '',
+    'the cookie field must reset',
+  );
 });
 
 console.log('');
