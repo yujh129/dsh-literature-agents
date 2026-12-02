@@ -22,7 +22,7 @@ export const DOMAINS = [
  * Shared evidence rule. Injected into every persona so that "真实可靠" is a
  * standing requirement rather than a per-task reminder.
  */
-const EVIDENCE_RULE =
+export const EVIDENCE_RULE =
   '证据规则：只输出可核验的内容。每条史料、论文、年份、卷次、引文都要给出处（URL、DOI、ISBN、卷页或 Wikidata 属性号）；检索不到就写“未检得”，并给出最小核实路径。禁止编造论文、作者、刊名、版次、页码或原文片段；禁止把“搜到相似标题”当成“文献存在”。不要调用其他专家，也不要假设自己看到了主会话的对话或项目内容。';
 
 /**

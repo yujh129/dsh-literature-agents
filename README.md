@@ -11,7 +11,7 @@
 
 <p align="center"><a href="#安装">安装</a> · <a href="#能力9-个工具">能力</a> · <a href="#专家与评审团">专家</a> · <a href="#使用示例">用法</a> · <a href="#输入区古籍开关">开关</a> · <a href="#配置">配置</a> · <a href="#兼容性">兼容性</a> · <a href="#开发自检">开发</a> · <a href="#english">English</a></p>
 
-给 DeepSeek Harness 加一张文献研究工作台：**9 个工具**（论文检索、学人生平、古籍检索与阅读、有据今译、引文核验）、**11 位文史专家子代理**、**3 个并行评审团**、一份分层检索与引用核验的研究协议技能，以及输入区一个按对话启停整套能力的**「古籍」开关**。
+给 DeepSeek Harness 加一张文献研究工作台：**10 个工具**（论文检索、学人生平、古籍检索与阅读、有据今译、引文核验、并行侦察队）、**11 位文史专家子代理**、**3 个并行评审团**、一份分层检索与引用核验的研究协议技能，以及输入区一个按对话启停整套能力的**「古籍」开关**。
 
 每个检索类输出都带一行 `数据源：… ✓/✗（原因）`：源失败时如实降级并给出线索，不补造结果、不编 DOI。
 
@@ -64,21 +64,22 @@ dsh plugin --profile web remove dsh-literature-agents
 
 </details>
 
-## 能力（9 个工具）
+## 能力（10 个工具）
 
 | 能力 | 工具 | 数据源 |
 | --- | --- | --- |
-| 论文检索 | `search_scholar_papers` | Crossref、OpenAlex，宿主网页搜索兜底 |
-| 学人生平 | `get_scholar_biography` | Wikidata（属性级溯源）+ OpenAlex 著作 |
+| 论文检索 | `search_scholar_papers` | Crossref、OpenAlex、NCPSSD 题录，宿主网页搜索兜底 |
+| 学人生平 | `get_scholar_biography` | Wikidata（属性级溯源）+ CBDB（本地库/在线深链）+ OpenAlex 著作 |
 | 古籍检索 | `search_classic_texts` | 中文维基文库全文检索 |
 | 古籍阅读 | `get_classic_text` | 中文维基文库页面正文 |
 | 古籍翻译 | `translate_classic` | 先检索平行文本与旧注，再由翻译专家今译 / 英译 |
 | 引文核验 | `verify_citation` | Crossref DOI、题名相似度 |
 | 专家召唤 | `summon_literature_expert` | 11 位文史专家子代理 |
 | 评审团 | `run_literature_panel` | 3 个并行评审团 |
+| 并行侦察队 | `dispatch_literature_scouts` | 2–5 名检索侦察兵（古籍/论文/生平/线索）并行分派 |
 | 专家名册 | `list_literature_experts` | 列出全部专家、领域与评审团 |
 
-9 个工具全部只读（检索 + 子代理运行），因此都声明了 `isConcurrencySafe`，可以在一轮里并行调用。
+10 个工具全部只读（检索 + 子代理运行），因此都声明了 `isConcurrencySafe`，可以在一轮里并行调用。
 
 ## 专家与评审团
 
@@ -98,6 +99,19 @@ dsh plugin --profile web remove dsh-literature-agents
 - 文学研究评审团 `literature-review-panel`：史学史 + 文学批评 + 比较文学 + 引用核验
 - 古籍翻译审校团 `translation-review-panel`：译文 + 旧注 + 训诂 + 引用
 
+## 并行侦察队
+
+`dispatch_literature_scouts` 一次派出 2–5 名**检索侦察兵**——每个都是带检索型人格的独立子代理，只跑自己那份检索工具、只交回带来源的简报，不替你下结论：
+
+| focus | 侦察兵 | 检索工具 |
+| --- | --- | --- |
+| `classics` | 古籍侦察兵 | `search_classic_texts` + `get_classic_text` |
+| `papers` | 论文侦察兵 | `search_scholar_papers`（题录三源） |
+| `biography` | 生平侦察兵 | `get_scholar_biography`（Wikidata + CBDB） |
+| `clues` | 线索侦察兵 | `search_scholar_papers`（site: 线索 + 网页兜底） |
+
+侦察兵真正并发运行（一次 `Promise.allSettled` 同时发起全部子代理）；单个失败不影响其余，返回里标注 `[侦察兵失败]` 与原因。汇总要求由主会话交叉核对来源、合并重复、标注「待确认」后统一交付。
+
 ## 使用示例
 
 ```text
@@ -116,7 +130,7 @@ dsh plugin --profile web remove dsh-literature-agents
 **「古籍」开关**（id `literature-toggle`，order 20）：
 
 - **开（品牌色圆点）**：本对话可调用 9 个文献工具，系统提示中含专家引导段。
-- **关（灰色圆点）**：在该会话的 Agent 上下文里 `tools.restrict({ deny })` 隐藏全部 9 个工具并移除引导段；其他对话不受影响。
+- **关（灰色圆点）**：在该会话的 Agent 上下文里 `tools.restrict({ deny })` 隐藏全部 10 个工具并移除引导段；其他对话不受影响。
 - **默认开启**：新对话继承「开」；只有显式关过（写入 `false`）的会话才是关闭状态。
 - 状态按 `SessionId` 存在 `~/.dsh/dsh-literature-agents/toggles.json`（`DSH_HOME` 优先），重启后仍在。
 - 切换立即作用于该会话的 Agent；若某一轮正在生成，从下一模型步开始生效。
@@ -217,7 +231,7 @@ npm run smoke:client     # client.js：模块 id、槽位注册、开关状态�
 
 ## 更新日志
 
-- **1.0.4** — 「数据源」设置从输入区浮动面板迁入应用设置页（slot `settings.section`，id `literature-sources`）：设置 → 文献数据源；界面按设置页卡片风格重写（主题 token、iOS 式开关、开/关徽标、焦点环、窄面板自适应）。输入区只保留「古籍」开关。
+- **1.0.5** — 新增 `dispatch_literature_scouts` 并行侦察队：一次派出 2–5 名带检索型人格的子代理（古籍/论文/生平/线索四种 focus）真正并发检索，各自交回带来源标注的简报；单个失败不影响其余。引导文案与 `literature-research` 技能同步鼓励多源查询走并行分派，而不是主会话逐个串行调工具。工具总数 9 → 10。 — 「数据源」设置从输入区浮动面板迁入应用设置页（slot `settings.section`，id `literature-sources`）：设置 → 文献数据源；界面按设置页卡片风格重写（主题 token、iOS 式开关、开/关徽标、焦点环、窄面板自适应）。输入区只保留「古籍」开关。
 - **1.0.3** — 中文数据面扩展：`search_scholar_papers` 接入 NCPSSD 免登录题录检索（节流 + 缓存 + 核心刊白名单打标）、`get_scholar_biography` 接入 CBDB（本地 SQLite 只读查询 + 人名在线深链）、`search_classic_texts` 增加识典古籍 / ctext 等全文平台入口；CNKI / 万方 / 维普因反爬与频控只给 site: 入口链接，不做抓取。新增输入区「数据源」设置面板（源开关、CBDB 路径、NCPSSD cookie 只写不回显，`sources.json` 以 0600 存储），`GET|POST …/sources` 路由带同源校验。
 - **1.0.2** — 修复专家召唤 / 评审团在新内核上失效：`SubagentActivationSpec` 自 0.2.1-rc.3 起扁平化（任务选项直接挂在 spec 上，嵌套 `request` 已移除），本版改为扁平形状并保留 legacy `request` 镜像。已在 DSH 0.2.2-rc.5 真实宿主上验证。
 - **1.0.1** — 对齐 0.2.2：用 `ctx.subagents.getProvider()` 探测替代已移除的 `list()`；市场标准 README；三套离线自检。
@@ -228,11 +242,11 @@ npm run smoke:client     # client.js：模块 id、槽位注册、开关状态�
 
 ## English
 
-`dsh-literature-agents` gives DeepSeek Harness a literature and classical-Chinese research kit: **9 tools** (scholarly paper search, scholar biographies from Wikidata, Chinese Wikisource full-text retrieval, grounded translation, citation verification, expert summoning, review panels, expert roster), **11 specialist subagents** across 5 domains, **3 parallel review panels**, a bundled research-protocol skill, and a composer switch that gates the whole kit per conversation.
+`dsh-literature-agents` gives DeepSeek Harness a literature and classical-Chinese research kit: **10 tools** (scholarly paper search, scholar biographies from Wikidata, Chinese Wikisource full-text retrieval, grounded translation, citation verification, expert summoning, review panels, parallel retrieval scouts, expert roster), **11 specialist subagents** across 5 domains, **3 parallel review panels**, a bundled research-protocol skill, and a composer switch that gates the whole kit per conversation.
 
 - **Install:** `dsh plugin --profile web add github:yujh129/dsh-literature-agents` (DSH >= 0.2.1-rc.2, declared via `engines.dsh`); a prebuilt `dsh-literature-agents-1.0.2.tgz` is attached to [GitHub Releases](https://github.com/yujh129/dsh-literature-agents/releases/latest).
 - **Compatibility:** developed on 0.2.1-rc.2, aligned with 0.2.2-rc.5 — `SubagentActivationSpec` is flattened since 0.2.1-rc.3 (`parent`/`prompt`/`maxDepth` sit on the spec), with a legacy nested `request` mirror kept for 0.2.1-rc.2 hosts; the `ctx.subagents.list()` removal is handled by probing `ctx.subagents.getProvider()`. Declared range `>=0.2.1-rc.2 <0.4.0-0`.
-- **Per-conversation switch:** the composer toggle registers at `conversation.input.left`, stores state per session in `~/.dsh/dsh-literature-agents/toggles.json`, and is on by default; disabling it hides all nine tools for that session only.
+- **Per-conversation switch:** the composer toggle registers at `conversation.input.left`, stores state per session in `~/.dsh/dsh-literature-agents/toggles.json`, and is on by default; disabling it hides all ten tools for that session only.
 - **Honest sources:** every retrieval prints `数据源：…` with a check mark or a failure reason; nothing is fabricated when a source is down.
 - **Tests:** `npm test` runs three offline smoke suites (`dev/manifest-smoke.mjs`, `dev/register-smoke.mjs`, `dev/client-smoke.mjs`).
 - **License:** MIT.

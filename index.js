@@ -48,7 +48,90 @@ import {
   wikisourcePage,
   wikisourceSearch,
 } from './sources.js';
-import { DOMAINS, EXPERTS, PANELS, expertById, panelById } from './experts.js';
+import { DOMAINS, EVIDENCE_RULE, EXPERTS, PANELS, expertById, panelById } from './experts.js';
+
+/**
+ * Retrieval scouts: search-kit personas for `dispatch_literature_scouts`.
+ *
+ * A scout is a lightweight expert whose persona is entirely about *finding and
+ * reporting* sources with one slice of the toolset — it never draws final
+ * conclusions. The `expert` entry reuses the expert-child pipeline (persona
+ * injection + tool denial) with an `internal: true` marker so the roster UI
+ * and the domain catalog stay about the eleven human-facing seats.
+ * @typedef {{ id: string, title: string, focus: string, instruction: string,
+ *   expert: { id: string, name: string, nameEn: string, persona: string } }}
+ */
+export const SCOUTS = [
+  {
+    id: 'classics',
+    title: '古籍侦察兵',
+    focus: 'classics',
+    instruction:
+      '只检索与报告，不下结论：优先 search_classic_texts 定位篇目、get_classic_text 读原文；引用原文注明书名/卷次/数据库版本，并说明标点为整理者所加。检索不到就写「未检得」。',
+    expert: {
+      id: 'scout-classics',
+      name: '古籍侦察兵',
+      nameEn: 'Classics Scout',
+      persona: `你是「古籍侦察兵」（Classics Scout），一支只负责检索与报告的侦察分队。
+任务边界：用 search_classic_texts 与 get_classic_text 检索中文维基文库并读取原文；报告里每条引文都要注明书名、卷次/篇名与数据库来源（例：维基文库《史記/卷007》），说明录入文本可能有讹字与异体字、标点为整理者所加。
+${EVIDENCE_RULE}`,
+    },
+  },
+  {
+    id: 'papers',
+    title: '论文侦察兵',
+    focus: 'papers',
+    instruction:
+      '只检索与报告，不下结论：用 search_scholar_papers 查论文题录（Crossref/OpenAlex/NCPSSD），报告每条含作者、年份、刊物、DOI/链接；找不到就明确写「未检得」，禁止编造题录。',
+    expert: {
+      id: 'scout-papers',
+      name: '论文侦察兵',
+      nameEn: 'Papers Scout',
+      persona: `你是「论文侦察兵」（Papers Scout），一支只负责检索与报告的侦察分队。
+任务边界：用 search_scholar_papers 检索论文题录；报告按「作者、年份、刊物（核心刊打标）、DOI/链接」逐条列出；核心刊白名单打标照抄工具输出；检索不到就写「未检得」并给出下一次检索建议词。
+${EVIDENCE_RULE}`,
+    },
+  },
+  {
+    id: 'biography',
+    title: '生平侦察兵',
+    focus: 'biography',
+    instruction:
+      '只检索与报告，不下结论：用 get_scholar_biography 查人物（Wikidata 字段级溯源 + 本机 CBDB 本地库命中）；报告区分「维基文库/维基数据有据」「CBDB 有据」「未检得」三类。',
+    expert: {
+      id: 'scout-biography',
+      name: '生平侦察兵',
+      nameEn: 'Biography Scout',
+      persona: `你是「生平侦察兵」（Biography Scout），一支只负责检索与报告的侦察分队。
+任务边界：用 get_scholar_biography 查询人物生平；报告区分三类：维基数据（Wikidata）字段有据（给属性号）、CBDB 本地库有据（给 CBDB 编号）、两者皆未检得。禁止把网页百科内容混入生平报告。
+${EVIDENCE_RULE}`,
+    },
+  },
+  {
+    id: 'clues',
+    title: '线索侦察兵',
+    focus: 'clues',
+    instruction:
+      '只检索与报告，不下结论：用 search_scholar_papers 的 site: 平台线索与宿主网页搜索找线索链接；报告只给 URL 与一句话摘要，标注「线索，未核验」。',
+    expert: {
+      id: 'scout-clues',
+      name: '线索侦察兵',
+      nameEn: 'Clues Scout',
+      persona: `你是「线索侦察兵」（Clues Scout），一支只负责检索与报告的侦察分队。
+任务边界：用 search_scholar_papers（includeWeb:"web"）与平台线索检索获取网页线索；报告每条只给「标题、URL、一句话摘要」，并统一标注「线索，未核验」；不访问、不抓取站点正文。
+${EVIDENCE_RULE}`,
+    },
+  },
+];
+
+/** Resolve a scout focus string to a scout entry. @param {unknown} query */
+function scoutFocus(query) {
+  const needle = normalize(query);
+  if (needle === '') return undefined;
+  return SCOUTS.find(
+    (scout) => scout.id === needle || scout.focus === needle || scout.title === textOf(query).trim(),
+  );
+}
 
 /** Cordis plugin name. */
 export const name = 'literature-agents';
@@ -57,7 +140,12 @@ export const name = 'literature-agents';
 export const inject = ['tools', 'systemPrompt', 'subagents', 'agents'];
 
 /** Tools this plugin owns; denied inside summoned children to stop recursion. */
-const OWN_TOOLS = ['list_literature_experts', 'summon_literature_expert', 'run_literature_panel'];
+const OWN_TOOLS = [
+  'list_literature_experts',
+  'summon_literature_expert',
+  'run_literature_panel',
+  'dispatch_literature_scouts',
+];
 
 /**
  * Every model-facing tool this bundle contributes. The per-conversation toggle
@@ -67,6 +155,7 @@ const LITERATURE_TOOLS = [
   'list_literature_experts',
   'summon_literature_expert',
   'run_literature_panel',
+  'dispatch_literature_scouts',
   'search_scholar_papers',
   'get_scholar_biography',
   'search_classic_texts',
@@ -272,7 +361,7 @@ function renderCatalog(domainKey) {
   lines.push(
     '',
     `评审团 ${PANELS.length} 个：${PANELS.map((panel) => `${panel.name}(${panel.id})`).join('、')}。`,
-    '用 summon_literature_expert 召唤单个专家，用 run_literature_panel 运行评审团。',
+    '用 summon_literature_expert 召唤单个专家，用 run_literature_panel 运行评审团，用 dispatch_literature_scouts 并行派出检索侦察兵。',
   );
   return lines.join('\n');
 }
@@ -300,14 +389,16 @@ ${panels}
 - search_classic_texts / get_classic_text：检索并读取古籍全文（中文维基文库；结果可附识典古籍等免费全文平台入口）
 - translate_classic：检索平行文本与旧注后，由古籍翻译家给出今译/英译
 - verify_citation：核验一条引文是否真实存在（DOI/题名比对）
+- dispatch_literature_scouts：一次并行派出 2-5 名检索侦察兵（古籍/论文/生平/线索），各自带检索型人格独立检索并交回带来源的简报
 
 使用规则：
 1. 凡涉及论文、生平、古籍原文、译文、参考文献，先调用工具；禁止仅凭记忆断言，禁止编造论文、作者、卷次或原文。
 2. 工具输出会标注数据源及失败情况。只把已返回结果当作事实；未检得就明确写“未检得”，并给出最小核实路径。
 3. 用户点名专家或需要专业视角时，直接调用 summon_literature_expert，不要先自己分析；多视角审查用 run_literature_panel。
-4. 编辑或审校论文、书稿、译文前，先加载 \`literature-research\` 技能，按其中的核验、引用与翻译规范执行。
-5. 专家是独立子代理，看不到本会话，task 必须自包含：目标、材料原文、版本信息、约束、期望输出。
-6. 每条引文给出 DOI、URL 或卷页；无法核实的标注“待确认”，不要用“应该”“可能是”掩盖。`;
+4. 需要多源并查（古籍原文 + 论文 + 生平 + 网页线索同时铺开）时，用 dispatch_literature_scouts 一次派出 2-5 名侦察兵并行检索；单一来源的查询自己直接调检索工具即可，不必派侦察兵。
+5. 编辑或审校论文、书稿、译文前，先加载 \`literature-research\` 技能，按其中的核验、引用与翻译规范执行。
+6. 专家是独立子代理，看不到本会话，task 必须自包含：目标、材料原文、版本信息、约束、期望输出。
+7. 每条引文给出 DOI、URL 或卷页；无法核实的标注“待确认”，不要用“应该”“可能是”掩盖。`;
 }
 
 /**
@@ -822,7 +913,7 @@ function disposeGate(sessionId) {
  *
  * Enabled: the standing guide section is registered on the Agent's own context,
  * so the model is told the literature tools exist.
- * Disabled: the guide is gone and `tools.restrict()` hides all nine tools from
+ * Disabled: the guide is gone and `tools.restrict()` hides all ten tools from
  * that Agent only — schema presentation, lookup and execution stay aligned.
  * @param {{ id: string, ctx?: any }} agent
  * @param {boolean} enabled
@@ -1229,6 +1320,66 @@ export function apply(ctx, rawConfig) {
         '',
         ...sections.flatMap((section) => [section, '']),
         '【汇总要求】以上是成员的独立意见，不是最终结论。请由主会话核验证据、合并重复项、按严重级别排序后统一交付；无法验证的内容标注为待确认。',
+      ].join('\n');
+    },
+  });
+
+  /* ---- 2. Parallel search scouts ---------------------------------------- */
+
+  registerTool({
+    name: 'dispatch_literature_scouts',
+    description:
+      'Dispatch several retrieval scouts in parallel: each scout is an independent subagent with a retrieval-focused persona that runs the literature tools itself and returns a source-labelled findings memo. Use this for multi-source research (classics text, papers, biography, web clues at once) instead of stepping through the search tools one by one; the scouts genuinely run concurrently. `task` must be self-contained because scouts cannot see this conversation. After they return, verify the evidence and merge the findings yourself; scout memos are input, not final conclusions.',
+    parameters: parameterSchema({
+      scouts: {
+        type: 'json',
+        description:
+          'Array of 2-5 scout assignments, each { focus, task }. focus picks the search kit: "classics" (古籍原文), "papers" (论文题录), "biography" (学人生平), "clues" (网页线索). task is that scout\'s complete, self-contained brief.',
+      },
+    }),
+    output: stringOutput(),
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const raw = Array.isArray(args?.scouts) ? args.scouts : [];
+      if (raw.length < 2) throw new Error('scouts 至少给 2 个分派，否则直接自己调检索工具即可。');
+      if (raw.length > 5) throw new Error('scouts 最多 5 个分派：太多侦察兵会拖慢整体返回。');
+      const assignments = raw.map((entry, index) => {
+        const scout = scoutFocus(entry?.focus);
+        const task = trimmed(entry?.task);
+        if (scout === undefined) {
+          throw new Error(
+            `scouts[${index}].focus 未知。可用：${SCOUTS.map((s) => s.id).join('、')}。`,
+          );
+        }
+        if (task === '') throw new Error(`scouts[${index}].task 不能为空：侦察兵看不到本会话。`);
+        return { scout, task, index };
+      });
+      const outcomes = await Promise.allSettled(
+        assignments.map(({ scout, task }) =>
+          runExpertChild(ctx, settings, scout.expert, task, scout.instruction, exec),
+        ),
+      );
+      const sections = [];
+      let succeeded = 0;
+      for (let index = 0; index < assignments.length; index += 1) {
+        const { scout } = assignments[index];
+        const outcome = outcomes[index];
+        if (outcome.status === 'fulfilled') {
+          succeeded += 1;
+          sections.push(`===== ${scout.title}（${scout.id}）=====\n${outcome.value}`);
+        } else {
+          const message = outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason);
+          sections.push(`===== ${scout.title}（${scout.id}）=====\n[侦察兵失败] ${message}`);
+        }
+      }
+      if (succeeded === 0) {
+        throw new Error(`全部侦察兵均失败：\n\n${sections.join('\n\n')}`);
+      }
+      return [
+        `【侦察队】${succeeded}/${assignments.length} 名侦察兵返回结果`,
+        '',
+        ...sections.flatMap((section) => [section, '']),
+        '【汇总要求】以上是各侦察兵的独立检索简报，不是最终结论。请由主会话交叉核对来源、合并重复发现、按主题整理后统一交付；无法核验的内容标注「待确认」。',
       ].join('\n');
     },
   });
