@@ -109,9 +109,9 @@ dsh plugin --profile web remove dsh-literature-agents
 
 典型链路：`search_classic_texts` → `get_classic_text` → `translate_classic`；证据不足时工具会明说「未检得」，而不是编一条出处。
 
-## 输入区「古籍」开关与「数据源」面板
+## 输入区「古籍」开关与设置页「文献数据源」
 
-输入框左侧工具行有两个按钮（槽位 `conversation.input.left`，详见 `client.js`）：
+输入框左侧工具行有一个按钮（槽位 `conversation.input.left`，详见 `client.js`）：
 
 **「古籍」开关**（id `literature-toggle`，order 20）：
 
@@ -122,14 +122,12 @@ dsh plugin --profile web remove dsh-literature-agents
 - 切换立即作用于该会话的 Agent；若某一轮正在生成，从下一模型步开始生效。
 - 这是**用户专属**操作：不提供对应的 Agent 工具，模型无法自行开关。
 
-**「数据源」面板**（id `literature-panel-entry`，order 21，齿轮按钮）：
+**设置页「文献数据源」**（slot `settings.section`，id `literature-sources`，order 26，1.0.4 起从输入区齿轮迁入应用设置）：
 
-- 四个源开关：NCPSSD 中文期刊题录、平台线索（site: 搜索）、古籍全文平台入口、CBDB 本地库。
+- 打开 Web GUI 的 **设置 → 文献数据源**；页面分三张卡片：来源开关（NCPSSD 中文期刊题录、平台线索 site: 搜索、古籍全文平台入口、CBDB 本地库，iOS 式开关 + 开/关徽标）、CBDB 本地库（SQLite 路径）、NCPSSD 访问凭证（cookie）。
 - CBDB SQLite 文件路径：指向 [CBDB 项目](https://projects.iq.harvard.edu/cbdb) 的 SQLite dump（自行下载，只读打开）；留空关闭。
 - NCPSSD cookie（可选）：机构镜像需要登录时粘贴完整 Cookie 请求头。**只写不回显**——保存后宿主只返回 `{configured: true}`，「清除 cookie」发送空串覆盖；配置文件 `sources.json` 以 `0600` 权限存在 `~/.dsh/dsh-literature-agents/`。
 - 改动保存后下一轮对话生效；`GET /plugins/dsh-literature-agents/sources` 读取（脱敏），`POST` 保存。
-
-门控与路由都在 `index.js`：`GET /plugins/dsh-literature-agents/state?session=<id>`、`POST …/toggle`、`GET|POST …/sources`。两个 POST 路由都做同源校验（拒绝 `sec-fetch-site: cross-site` 与 `Origin`/`Host` 不匹配的请求），与 dshmarket 的写路由同一策略。没有 Web 服务（如纯 TUI）时按钮不存在，工具照常可用。
 
 ## 技能
 
@@ -219,6 +217,7 @@ npm run smoke:client     # client.js：模块 id、槽位注册、开关状态�
 
 ## 更新日志
 
+- **1.0.4** — 「数据源」设置从输入区浮动面板迁入应用设置页（slot `settings.section`，id `literature-sources`）：设置 → 文献数据源；界面按设置页卡片风格重写（主题 token、iOS 式开关、开/关徽标、焦点环、窄面板自适应）。输入区只保留「古籍」开关。
 - **1.0.3** — 中文数据面扩展：`search_scholar_papers` 接入 NCPSSD 免登录题录检索（节流 + 缓存 + 核心刊白名单打标）、`get_scholar_biography` 接入 CBDB（本地 SQLite 只读查询 + 人名在线深链）、`search_classic_texts` 增加识典古籍 / ctext 等全文平台入口；CNKI / 万方 / 维普因反爬与频控只给 site: 入口链接，不做抓取。新增输入区「数据源」设置面板（源开关、CBDB 路径、NCPSSD cookie 只写不回显，`sources.json` 以 0600 存储），`GET|POST …/sources` 路由带同源校验。
 - **1.0.2** — 修复专家召唤 / 评审团在新内核上失效：`SubagentActivationSpec` 自 0.2.1-rc.3 起扁平化（任务选项直接挂在 spec 上，嵌套 `request` 已移除），本版改为扁平形状并保留 legacy `request` 镜像。已在 DSH 0.2.2-rc.5 真实宿主上验证。
 - **1.0.1** — 对齐 0.2.2：用 `ctx.subagents.getProvider()` 探测替代已移除的 `list()`；市场标准 README；三套离线自检。

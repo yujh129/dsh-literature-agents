@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 
 const SLOT = 'conversation.input.left';
 const ENTRY_ID = 'literature-toggle';
+const SECTION_ID = 'literature-sources';
 const ENTRY_PANEL = 'literature-panel-entry';
 const ROUTE = '/plugins/dsh-literature-agents';
 
@@ -212,19 +213,18 @@ const slots = {
   },
 };
 
-await check('apply registers both composer entries', () => {
+await check('apply registers the composer switch and a settings page', () => {
   module.apply({ slots });
-  assert.equal(injectedSlot, SLOT);
   assert.deepEqual(registered, [
     { name: SLOT, id: ENTRY_ID, order: 20 },
-    { name: SLOT, id: ENTRY_PANEL, order: 21 },
+    { name: 'settings.section', id: SECTION_ID, order: 26, label: '文献数据源' },
   ]);
   assert.equal(typeof components[0], 'function');
   assert.equal(typeof components[1], 'function');
 });
 
 const Component = components[0];
-const GearEntry = components[1];
+const SettingsPage = components[1];
 
 /* ---- 2. First paint and Host read -------------------------------------- */
 
@@ -340,7 +340,7 @@ await check('styles, glyph and label are inline, theme-token based', () => {
   assert.ok(textsOf(harness.tree).includes('古籍'));
 });
 
-/* ---- 6. The data-source panel ------------------------------------------- */
+/* ---- 6. The data-source settings page ----------------------------------- */
 
 const sourcesBody = {
   ncpssd: true,
@@ -352,63 +352,61 @@ const sourcesBody = {
 };
 
 /**
- * Each panel test needs its own bundle instance: the factory closes over the
- * `React` it is given, so a component mounted on harness X must come from a
- * factory bound to X's react, or its state updates land elsewhere.
+ * The settings page replaces the old floating panel. Each test needs its own
+ * bundle instance: the factory closes over the `React` it is given, so a
+ * component mounted on harness X must come from a factory bound to X's react,
+ * or its state updates land elsewhere.
  */
-function bootGear(harness) {
-  const gearComponents = [];
+function bootSettingsPage(harness) {
+  const pageComponents = [];
   loaded.factory(() => harness.react).apply({
     slots: {
       inject: (name, callback) => callback(),
       register: (entry, component) => {
-        gearComponents.push(component);
+        if (entry.name === 'settings.section') pageComponents.push(component);
         return () => {};
       },
     },
   });
-  const gear = gearComponents[1];
-  assert.equal(typeof gear, 'function', 'the gear entry is missing');
-  return gear;
+  const page = pageComponents[0];
+  assert.equal(typeof page, 'function', 'the settings-page entry is missing');
+  return page;
 }
 
-await check('the gear opens a panel that reads GET /sources', async () => {
+await check('the settings page mounts into its slot and reads GET /sources', async () => {
   responder = json(sourcesBody);
   const panel = createHarness();
-  panel.mount(bootGear(panel), {});
+  panel.mount(bootSettingsPage(panel), {});
   await panel.settle();
-  const gear = one(
-    panel.tree,
-    (node) => node.type === 'button' && node.props['aria-label'] === '数据源设置',
-  );
-  assert.equal(gear.props['data-on'], '0');
-  assert.equal(nodes(panel.tree, (node) => node.props?.role === 'dialog').length, 0, 'closed at first');
-  gear.props.onClick();
-  await panel.settle();
-  assert.equal(nodes(panel.tree, (node) => node.props?.role === 'dialog').length, 1, 'open after click');
   const get = requests
     .filter((entry) => entry.options.method === undefined && String(entry.url).endsWith('/sources'))
     .pop();
   assert.ok(get, 'no GET /sources was sent');
-  const checkboxes = nodes(panel.tree, (node) => node.type === 'input' && node.props.type === 'checkbox');
+  const checkboxes = nodes(
+    panel.tree,
+    (node) => node.type === 'input' && node.props.type === 'checkbox' && node.props.role === 'switch',
+  );
   assert.equal(checkboxes.length, 4, 'four source switches');
   assert.ok(
     nodes(panel.tree, (node) => node.type === 'input' && node.props.type === 'text').length >= 1,
     'CBDB path field',
   );
   assert.ok(nodes(panel.tree, (node) => node.type === 'textarea').length === 1, 'cookie field');
-  // Closed panel mounts no dialog back.
-  one(panel.tree, (node) => node.type === 'button' && node.props['aria-label'] === '关闭').props.onClick();
-  await panel.settle();
-  assert.equal(nodes(panel.tree, (node) => node.props?.role === 'dialog').length, 0);
+  assert.ok(textsOf(panel.tree).includes('文献数据源'), 'page title missing');
+  // The polished chrome really is there: cards, iOS-style switch, focus ring.
+  assert.ok(nodes(panel.tree, (node) => node.props?.className === 'dslt-card').length >= 3, 'cards missing');
+  assert.ok(nodes(panel.tree, (node) => node.props?.className === 'dslt-sw-track').length === 4, 'switch tracks missing');
+  assert.ok(
+    textsOf(panel.tree).some((text) => text.includes('开启')) &&
+      textsOf(panel.tree).some((text) => text.includes('关闭')),
+    'on/off badges missing',
+  );
 });
 
 await check('saving posts the switches and path, without an untouched cookie', async () => {
   responder = json(sourcesBody);
   const panel = createHarness();
-  panel.mount(bootGear(panel), {});
-  await panel.settle();
-  one(panel.tree, (node) => node.type === 'button' && node.props['aria-label'] === '数据源设置').props.onClick();
+  panel.mount(bootSettingsPage(panel), {});
   await panel.settle();
   // Flip one switch and type a CBDB path, settling so the click below sees the
   // fresh render (real React re-renders between events too).
@@ -441,9 +439,7 @@ await check('saving posts the switches and path, without an untouched cookie', a
 await check('the cookie is write-only: paste posts it, clear empties it', async () => {
   responder = json(Object.assign({}, sourcesBody, { ncpssdCookie: { configured: true } }));
   const panel = createHarness();
-  panel.mount(bootGear(panel), {});
-  await panel.settle();
-  one(panel.tree, (node) => node.type === 'button' && node.props['aria-label'] === '数据源设置').props.onClick();
+  panel.mount(bootSettingsPage(panel), {});
   await panel.settle();
   const textarea = one(panel.tree, (node) => node.type === 'textarea');
   textarea.props.onChange({ target: { value: 'CP-Flake=x' } });
@@ -456,7 +452,7 @@ await check('the cookie is write-only: paste posts it, clear empties it', async 
     .find((entry) => entry.options.method === 'POST' && String(entry.url).endsWith('/sources'));
   assert.ok(post, 'no POST /sources was sent');
   assert.equal(JSON.parse(post.options.body).ncpssdCookie, 'CP-Flake=x');
-  assert.ok(textsOf(panel.tree).some((text) => text.includes('不回显')), 'masked hint missing');
+  assert.ok(textsOf(panel.tree).some((text) => text.includes('不再回显')), 'masked hint missing');
   // Clearing sends an empty string and the field resets.
   const clear = one(
     panel.tree,
